@@ -1,4 +1,4 @@
-# ✳ Asterisk
+# ✳ Asterisk (WIP)
 
 One workspace for every agent.
 
