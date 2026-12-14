@@ -1,121 +1,69 @@
-<p align="center">
-  <a href="https://t3.codes">
-    <img src="./assets/prod/t3-black-web-icon-192x192.png" width="80" height="80" alt="T3 Code logo" />
-  </a>
-</p>
+# ✳ Asterisk
 
-<h1 align="center">T3 Code</h1>
+One workspace for every agent.
 
-<p align="center">The open-source control plane for coding agents.</p>
+## Why I forked T3 Code
 
-<p align="center">
-  <a href="https://t3.codes/download"><strong>Download</strong></a> ·
-  <a href="https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824">iOS</a> ·
-  <a href="https://play.google.com/store/apps/details?id=com.t3tools.t3code">Android</a> ·
-  <a href="https://app.t3.codes">Web</a> ·
-  <a href="./docs/README.md">Docs</a> ·
-  <a href="https://discord.gg/jn4EGJjrvv">Discord</a>
-</p>
+I use Pi, Grok Bot, ChatGPT, Codex, and a few other AI tools pretty regularly. There's usually something I like about each one that I wish I could use with the others.
 
-<p align="center">
-  <a href="https://t3.codes">
-    <img src="./.github/readme/hero.webp" width="100%" alt="T3 Code on desktop with a finished Claude thread, next to the phone app asking to approve a command from Codex" />
-  </a>
-</p>
+I like how much Grok Bot experiments with interaction design. I can focus on what I'm working on without having to think much about where to click or what to type next. It feels a bit like Vim for the agent era.
 
-T3 Code runs the coding agents on your machine and gives them one fast interface. Start a thread at your desk, then approve the next step from your phone.
+I like ChatGPT's approach to intelligent UI, where the interface changes depending on what I'm doing. For example, when I'm drafting an email, I can edit it directly in a [writing block](https://help.openai.com/en/articles/20001246-working-with-writing-blocks-and-code-blocks-in-chatgpt).
 
-It works with Claude Code, Codex, Cursor, OpenCode, Grok Build, Antigravity, Kiro, Pi, Muse Code, fx, and any [ACP](./docs/user/providers-acp.md) agent. If an agent is set up on your computer, T3 Code can control it.
+I'd like to have the good parts of each interface across all the harnesses I use. T3 Code gives me a way to bring in the parts I like from each tool while keeping each provider's native harness.
 
-## What you get
+Some of these features are specific to how I work. Others are things I want to use now while I wait for T3 Code to add them.
 
-- **Your subscriptions.** T3 Code does not resell tokens. It drives the agents you are already signed in to.
-- **Every agent in one place.** Change models in the middle of a thread. Let Claude hand a task to Codex.
-- **Desktop, web, and phone.** One server, and every client shows the same threads. There are apps for iOS and Android.
-- **Remote ready.** Run agents on any machine. Connect over your local network, Tailscale, or [T3 Connect](./docs/user/remote-access.md).
-- **Git built in.** Each thread can work in its own worktree. Review the diff, then commit, push, and open a pull request with one button.
-- **Fast.** Performance is a feature here. We measure it, and we treat a dropped frame as a bug.
-- **Open.** Source code is MIT licensed. If you don't like something, fork it under your own branding (see [Trademarks and forks](#trademarks-and-forks)).
+I've also been using the fork to learn more about harness development and how to design and build interfaces for agents. For example, how much help does an agent actually need? And when it needs input from me, what's the easiest way for me to give it?
 
-## Install
+## Features
 
-### Desktop app
+### Review work in chat
 
-[Download T3 Code](https://t3.codes/download) for macOS, Windows, or Linux. You can also use a package manager:
+- **Interactive replies.** Inspired by Grok Bot and ChatGPT. Agents can show comparisons, galleries, and forms directly in chat. You can answer several questions in one go without typing out each choice or waiting for the next question.
 
-| Platform       | Command                                                              |
-| -------------- | -------------------------------------------------------------------- |
-| macOS          | `brew install --cask t3-code`                                        |
-| Windows        | `winget install T3Tools.T3Code` or `scoop install extras/t3code`     |
-| Arch Linux     | `yay -S t3code-bin`                                                  |
-| Nix            | `nix profile add github:NixOS/nixpkgs/nixos-unstable#t3code`         |
-| Debian, Ubuntu | `.deb` from [Releases](https://github.com/pingdotgg/t3code/releases) |
+![Choosing who gets early access to search and adding a note](.github/readme/asterisk/replies.png)
 
-### Command line
+- **Editable drafts.** Inspired by ChatGPT. Edit the text yourself or review the agent's suggested changes one at a time. The draft stays in the conversation while the agent works.
 
-This installs the `t3` command. Run `t3` to start the server and open the web app.
+![Reviewing suggested edits to release notes](.github/readme/asterisk/draft.png)
 
-```bash
-curl -fsSL https://t3.codes/install.sh | sh
-```
+- **Passage comments.** T3 Code lets you quote and comment on an agent's reply. Asterisk extends that to your own messages, files, diffs, PDFs, and terminal output. On desktop, select text in a reply and start typing. The comment box opens on the first keystroke, so you can skip clicking Cite in the toolbar.
 
-On Windows, in PowerShell:
+- **Feedback.** I wanted a quick way to keep track of what models do well and where they struggle. I can mark a passage as helpful or unhelpful right as I'm reading it, then go back through those examples in the thread's Feedback tab to see what I should change in my harness. Ratings are saved locally.
 
-```powershell
-irm https://t3.codes/install.ps1 | iex
-```
+![Feedback on two passages in the same reply](.github/readme/asterisk/feedback.png)
 
-To try it once without an install, run `npx t3@latest`.
+### Find and reuse context
 
-### Phone
+- **Session search.** You and your agents can search T3 conversations by wording or, with indexing enabled, by meaning. You can jump straight to a matching message from the command palette. Agents can also search indexed sessions from other supported tools.
+- **Snippet box.** I often want to keep a few useful parts of a conversation without having to scroll back through the whole thread. You can save a passage or a full message and rename it later.
 
-Get the app from the [App Store](https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824) or [Google Play](https://play.google.com/store/apps/details?id=com.t3tools.t3code). Then follow [remote access](./docs/user/remote-access.md) to connect it to your computer.
+![Three snippets saved in the same thread](.github/readme/asterisk/snippet.png)
 
-### Sign in to an agent
+- **Codeshape.** I find long replies easier to read when I can see how the clauses fit together. Codeshape breaks up the text and indents related clauses. Here's the same reply with Codeshape off and on.
 
-T3 Code needs one agent that is installed and signed in. For example, install [Claude Code](https://claude.com/product/claude-code) and run `claude auth login`, or install [Codex CLI](https://developers.openai.com/codex/cli) and run `codex login`.
+![Search explanation in the standard reading view](.github/readme/asterisk/plain.png)
 
-[Provider setup](./docs/user/install.md#providers) has the steps for each agent. [Install T3 Code](./docs/user/install.md) covers nightly builds, AppImage, WSL, and NixOS.
+![The same explanation with Codeshape enabled](.github/readme/asterisk/codeshape.png)
 
-## "Wait, what are you selling me?"
+### Share tools across providers
 
-Nothing. We built T3 Code because we wanted the best possible development experience with agents. We were inspired by existing solutions like the Codex desktop app, Conductor, Claude Desktop and Cursor Glass, but none met our bar.
+- **Per-tool MCP permissions.** In T3 Code, you can enable or disable an entire MCP server. Asterisk also lets you pick which tools an agent can use on each HTTP server. For example, I can let an agent search and read issues through a connector while keeping the tools for editing and closing issues disabled.
+- **Classification.** I liked using a decision (System Zero) model in Pi for small tasks like triaging bug reports. I wanted that option across providers, so I added `t3_classify`. An agent can pass it a bug report and ask which team should handle it, how severe it is, and whether it includes steps to reproduce. It gets all three answers in one call, using T3 Code's text generation model by default.
 
-We wanted something performant, remote-ready, and truly open. If we ever go the wrong direction, we want you to have everything you need to fork the source code and build the tool that you want, under your own name and branding.
+### More Autonomous Agents (Look Ma, Hands Off!)
 
-## Documentation
+- **Thread timer.** You or the agent can set a time budget. The agent sees how much time remains and gets a reminder when time is up. The timer doesn't cut it off.
+- **Goal watchdog.** If a thread goes idle with an unfinished goal, the watchdog can prompt it to continue. It waits when another agent is still working or the thread is watching a pull request.
+- **Fusion.** Inspired by Devin's Fusion Mode. A smaller model checks long conversations for instructions the main agent may have missed after summarization. It shows you the relevant messages so you can decide whether to follow up.
 
-- [Install and first run](./docs/user/install.md)
-- [Remote access from a phone or another machine](./docs/user/remote-access.md)
-- [Permission modes](./docs/user/permission-modes.md)
-- [Source control](./docs/user/source-control.md)
-- [Connect outside agents over MCP](./docs/user/outside-agents.md)
-- [FAQ](./docs/user/faq.md)
+Some of this overlaps with what providers are working on. Codex, for example, now has a Persistent option.
 
-[All docs](./docs/README.md) has the full list.
+## Keeping up with upstream
 
-## Contributing
+I still want the changes the T3 Code team ships. As the fork grew, I was spending more time resolving conflicts and rebuilding the app to try small changes.
 
-We have limited review capacity. Small, focused fixes are the most likely to be merged. Features need an approved discussion first.
+I now keep features on separate branches. A local updater combines them with upstream changes, builds the app, and runs checks in the background. I can keep using the current build until I'm ready to reload.
 
-- Read [CONTRIBUTING.md](./CONTRIBUTING.md) before you report a bug or open a pull request.
-- Put feature requests in [Ideas](https://github.com/pingdotgg/t3code/discussions/categories/ideas).
-- Build from source with the [development runbook](./docs/operations/00_development.md#first-checkout). The [architecture overview](./docs/internals/01_architecture.md) explains how it works.
-- Get help in [Discord](https://discord.gg/jn4EGJjrvv).
-
-## License
-
-The source code in this repository is licensed under the [MIT License](./LICENSE).
-
-## Trademarks and forks
-
-The MIT license applies **only to the source code**. It does not grant any rights to T3 Tools, Inc.'s trademarks, branding, or trade dress, including the **T3 Code** name, wordmark, logos, and application icons.
-
-If you fork, redistribute, or build on T3 Code's source code:
-
-- **Use your own branding.** Replace the T3 Code name, wordmark, logos, and application icons in any public fork, redistributed build, website, package, or app store listing.
-- **Be explicitly clear that your project is unofficial.** Do not use the T3 Code name, wordmark, logo, or branding in your own projects without making it unmistakably clear that your project is unofficial and not affiliated with or endorsed by T3 Tools, Inc.
-
-Using our name, wordmark, logo, or branding in a way that suggests official status or affiliation is trademark infringement and unlawful. **Any project indicating or implying that it is an official version of T3 Code when it is not will be pursued to the full extent of the law.**
-
-See [TRADEMARK.md](./TRADEMARK.md) for the full trademark and branding policy.
+Thanks to the T3 Code team for making this possible. The source retains the [MIT license](./LICENSE). See the [trademark policy](./TRADEMARK.md) for terms covering T3's name and branding.
