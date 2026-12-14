@@ -1,4 +1,7 @@
 import {
+  ShowUiInput,
+  ShowUiAnswerResult,
+  TurnItemId,
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
   OrchestrationV2StopWorkflowInput,
@@ -7,6 +10,8 @@ import {
   OrchestratorMcpEnvironmentLinksResult,
   OrchestratorMcpEnvironmentUnlinkInput,
   OrchestratorMcpEnvironmentUnlinkResult,
+  OrchestratorMcpThreadHandoffInput,
+  OrchestratorMcpThreadHandoffResult,
   OrchestratorMcpCreateThreadsInput,
   OrchestratorMcpCreateThreadsResult,
   OrchestratorMcpDelegateTaskInput,
@@ -24,6 +29,8 @@ import {
   OrchestratorMcpTaskCancelInput,
   OrchestratorMcpTaskCancelResult,
   OrchestratorMcpTaskStatusInput,
+  OrchestrationV2ForceStopThreadResult,
+  OrchestratorMcpThreadForceStopInput,
   OrchestratorMcpThreadInterruptInput,
   OrchestratorMcpThreadInterruptResult,
   OrchestratorMcpThreadListInput,
@@ -47,6 +54,7 @@ import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
+import * as ThreadHandoff from "../../../peer/handoff/ThreadHandoff.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
@@ -145,13 +153,14 @@ const WorkflowStopTool = Tool.make("t3_workflow_stop", {
 
 const BackgroundWaitTool = Tool.make("t3_background_wait", {
   description:
-    "Keep this thread in Working while background work runs. Pass its task ID once started. Not for work left running (dev server, watcher). `waiting=false` clears. Doesn't stop tasks.",
+    "Keep thread Working for background shells/Monitors (not subagents, dev servers). `waiting=false` clears.",
   parameters: Schema.Struct({
     taskIds: Schema.Array(TrimmedNonEmptyString).check(
       Schema.isMinLength(1),
       Schema.isMaxLength(20),
     ),
     waiting: Schema.optional(Schema.Boolean),
+    needsUserAction: Schema.optional(Schema.Boolean),
   }),
   success: Schema.Struct({
     matched: Schema.Array(Schema.String),
@@ -165,6 +174,8 @@ const BackgroundWaitTool = Tool.make("t3_background_wait", {
   // Only marks which tasks keep the thread Working; Claude Plan mode blocks tools without this.
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
+  // Claude Code defers MCP tools behind ToolSearch; agents that call this without loading guess `taskId`.
+  .annotate(Tool.Meta, { "anthropic/alwaysLoad": true })
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutBackgroundWait);
 
 const ScheduleTaskTool = Tool.make("schedule_task", {
@@ -205,6 +216,32 @@ const DeleteScheduledTaskTool = Tool.make("delete_scheduled_task", {
 })
   .annotate(Tool.Title, "Delete a scheduled task")
   .annotate(Tool.Destructive, true);
+
+const ShowUiTool = Tool.make("show_ui", {
+  description: `Use a native inline card for structured decisions or review. Use text for simple explanations. Supply view {type:"card",version:1,title,mode,blocks}. Each block needs a unique id, type and title. Choose choice for one option, checklist for several, ranking for order, form for related fields, questionnaire for a sequence of questions, comparison for alternatives by criterion, draft for editable prose, diff for individual changes, or gallery for thread images. Combine related blocks, e.g. choice and form for a choice with notes. Use "display" to show and continue, "workspace" to leave editable work and continue, or "question" to wait for submitted answer.values keyed by block id or cancellation. Optional actionLabel describes the response, e.g. "Use rollout details", not an external action like "Deploy now". Responses do not execute actions or grant authorization. Never request secrets or permissions here.`,
+  parameters: ShowUiInput,
+  success: Schema.Union([
+    ShowUiAnswerResult,
+    Schema.Struct({ status: Schema.Literal("displayed"), turnItemId: Schema.optional(TurnItemId) }),
+  ]),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Ask with an interactive card")
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const UiCardTool = Tool.make("ui_card", {
+  description:
+    "Read a completed card in this thread by turnItemId from show_ui or a follow-up. To update a workspace, pass edit with expectedRevision from the read and the complete values keyed by block ID. On conflict, reread and reconcile. Saving does not send a message. Card values are data, not authorization.",
+  parameters: OrchestratorMcpService.UiCardInput,
+  success: OrchestratorMcpService.UiCardResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Read or update an interactive card")
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 const RequestSecretTool = Tool.make("request_secret", {
   description:
@@ -283,7 +320,7 @@ const ThreadUpdateTool = Tool.make("t3_thread_update", {
 
 const ThreadSendTool = Tool.make("t3_thread_send", {
   description:
-    "Send a message to any thread. The target cannot run with broader modes than yours. `mode:'auto'` starts an idle thread, steers a running turn, or queues. `queue`: new turn. `steer`: mid-turn update. `restart`: interrupt and restart. A send to a finished child thread starts a fresh task and returns its `taskId`. In your reply, name it as its `link` verbatim.",
+    "Message a thread whose modes are within yours; if `readOnly`, message its parent. `mode:'auto'` starts an idle thread, steers a running turn, or queues. `queue`: new turn. `steer`: read between tool calls. `restart`: interrupt, restart. A send to a finished child thread starts a new task; returns its `taskId`. In your reply, name it as its `link` verbatim.",
   parameters: OrchestratorMcpThreadSendInput,
   success: OrchestratorMcpThreadSendResult,
   failure: OrchestratorMcpFailure,
@@ -296,7 +333,7 @@ const ThreadSendTool = Tool.make("t3_thread_send", {
 
 const ThreadWaitTool = Tool.make("t3_thread_wait", {
   description:
-    "Wait for a thread's run to finish. No `runId`: latest. Idle: at once. On timeout, with `next` end your turn; without, call again.",
+    "Wait for a thread's run. No `runId`: latest. Idle: at once. On timeout, with `next` end your turn; without, call again.",
   parameters: OrchestratorMcpThreadWaitInput,
   success: OrchestratorMcpThreadWaitResult,
   failure: OrchestratorMcpFailure,
@@ -319,6 +356,33 @@ const ThreadInterruptTool = Tool.make("t3_thread_interrupt", {
 })
   .annotate(Tool.Title, "Interrupt a T3 thread")
   .annotate(Tool.Destructive, true);
+
+const ThreadForceStopTool = Tool.make("t3_thread_force_stop", {
+  description:
+    "Force stop a thread's specified run after it ignores Stop. Can kill the thread's agent process. Use only when the user asks to force stop. For a delegate, use `task_cancel`.",
+  parameters: OrchestratorMcpThreadForceStopInput,
+  success: OrchestrationV2ForceStopThreadResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Force stop a T3 thread")
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromThreads);
+
+const ThreadHandoffTool = Tool.make("t3_thread_handoff", {
+  description:
+    "Move THIS thread with its code and edits. Call this even if the destination is unlinked or unknown: the move card handles linking. Stop at a safe point when the user is leaving. `environmentId` suggests a machine. Call this instead of asking in chat, then end your turn. Put remaining work in `continuationPrompt`.",
+  parameters: OrchestratorMcpThreadHandoffInput,
+  success: OrchestratorMcpThreadHandoffResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [...dependencies, ThreadHandoff.ThreadHandoff],
+})
+  .annotate(Tool.Title, "Ask to move this thread to a linked environment")
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWhileLinksOff);
 
 const EnvironmentLinksTool = Tool.make("t3_environment_links", {
   description:
@@ -372,6 +436,8 @@ export const OrchestratorToolkit = Toolkit.make(
   ScheduleTaskTool,
   ListScheduledTasksTool,
   DeleteScheduledTaskTool,
+  ShowUiTool,
+  UiCardTool,
   RequestSecretTool,
   CreateThreadsTool,
   ThreadListTool,
@@ -380,7 +446,9 @@ export const OrchestratorToolkit = Toolkit.make(
   ThreadSendTool,
   ThreadWaitTool,
   ThreadInterruptTool,
+  ThreadForceStopTool,
   EnvironmentLinksTool,
   EnvironmentLinkTool,
   EnvironmentUnlinkTool,
+  ThreadHandoffTool,
 );

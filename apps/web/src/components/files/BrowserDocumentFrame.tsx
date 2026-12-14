@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  type MessageId,
   type KeybindingCommand,
   type KeybindingShortcut,
   MODEL_PICKER_JUMP_KEYBINDING_COMMANDS,
@@ -28,6 +29,8 @@ import {
   normalizeEventKey,
 } from "@t3tools/shared/keybindings";
 import {
+  createContext,
+  useContext,
   lazy,
   type ReactNode,
   Suspense,
@@ -37,6 +40,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { attachFrameSelection, receiveFrameSelection } from "~/lib/frameQuotes";
 import { isElectron } from "~/env";
 import { FileSurfaceLoading } from "./fileSurfaceChrome";
 import type { PdfViewState } from "./PdfViewer";
@@ -76,8 +80,7 @@ const HTML_RENDER_SHORTCUT_COMMANDS: ReadonlySet<KeybindingCommand> = new Set([
   ...MODEL_PICKER_JUMP_KEYBINDING_COMMANDS,
 ]);
 
-export const isPdfPreviewFile = (path: string): boolean =>
-  /\.pdf$/i.test(path.split(/[?#]/, 1)[0] ?? "");
+export const isPdfPreviewFile = (path: string): boolean => /\.pdf$/i.test(path);
 
 const PdfViewer = lazy(() => import("./PdfViewer"));
 
@@ -86,6 +89,7 @@ function PdfDocument(props: {
   src: string;
   title: string;
   documentKey: string;
+  isLocalFile: boolean;
   threadRef: ScopedThreadRef | undefined;
   actions?: ReactNode;
 }) {
@@ -95,6 +99,7 @@ function PdfDocument(props: {
       key={props.documentKey}
       src={props.src}
       title={props.title}
+      isLocalFile={props.isLocalFile}
       positionKey={props.documentKey}
       initialView={view}
       onViewChange={setView}
@@ -104,10 +109,14 @@ function PdfDocument(props: {
   );
 }
 
+// Native PDF plugins do not expose selections to their embedding document.
+export const SelectablePdf = createContext(false);
+
 // Keep signed URL renewals from reloading the same revision.
 function PdfDocumentRevision(props: {
   src: string;
   title: string;
+  isLocalFile: boolean;
   positionKey: string;
   initialView: PdfViewState;
   onViewChange: (view: PdfViewState) => void;
@@ -118,7 +127,10 @@ function PdfDocumentRevision(props: {
   const openLink = useOpenLink(props.threadRef);
   // The Electron shell does not enable PDF plugins. WebKit embeds on iOS
   // expose only the first page, even when pdfViewerEnabled reports support.
+  const selectable = useContext(SelectablePdf);
   const native =
+    !selectable &&
+    props.isLocalFile &&
     !isElectron &&
     navigator.pdfViewerEnabled &&
     !/iPad|iPhone|iPod/.test(navigator.userAgent) &&
@@ -133,8 +145,9 @@ function PdfDocumentRevision(props: {
   ) : (
     <Suspense fallback={<FileSurfaceLoading />}>
       <PdfViewer
-        src={src}
+        src={props.src}
         title={props.title}
+        isLocalFile={props.isLocalFile}
         positionKey={props.positionKey}
         initialView={props.initialView}
         onViewChange={props.onViewChange}
@@ -155,6 +168,7 @@ export function BrowserDocumentFrame(props: {
   readonly src: string;
   readonly title: string;
   readonly pdf: boolean;
+  readonly isLocalFile?: boolean;
   readonly htmlRender?: boolean;
   readonly threadRef?: ScopedThreadRef | undefined;
   /** Stable resource identity and revision; defaults to src for callers that reload on URL changes. */
@@ -169,6 +183,7 @@ export function BrowserDocumentFrame(props: {
     <PdfDocument
       key={props.documentId ?? key}
       documentKey={key}
+      isLocalFile={props.isLocalFile === true || props.src.startsWith("blob:")}
       src={props.src}
       title={props.title}
       threadRef={props.threadRef}
@@ -301,18 +316,24 @@ function FileDocument(props: {
 
 /** Keep the initial URL while mounted; re-signing must not reload the page. */
 export function HtmlRenderDocument(props: {
+  readonly citationMessageId?: MessageId | undefined;
+  readonly citationRevision?: string | undefined;
   readonly src: string;
   readonly title: string;
+  readonly frameRef?: React.RefObject<HTMLIFrameElement | null>;
   readonly className?: string;
   readonly threadRef?: ScopedThreadRef | undefined;
   readonly onContentHeight?: (height: number) => void;
+  readonly onUnhandledEscape?: () => void;
+  readonly onCitationAccepted?: () => void;
   /** Keeps the page's scrollIntoView calls from scrolling the host, for frames inline in the chat. */
   readonly containScroll?: boolean | undefined;
   /** Reports fullscreen changes so virtualized rows can stay mounted. */
   readonly onFullscreenChange?: ((fullscreen: boolean) => void) | undefined;
 }) {
   const theme = useHtmlRenderTheme();
-  const frameRef = useRef<HTMLIFrameElement>(null);
+  const internalFrameRef = useRef<HTMLIFrameElement>(null);
+  const frameRef = props.frameRef ?? internalFrameRef;
   const [src] = useState(
     () =>
       `${props.src.split("#", 1)[0]}${htmlRenderThemeFragment(theme)}${props.containScroll ? HTML_RENDER_CONTAIN_SCROLL_FRAGMENT : ""}`,
@@ -415,18 +436,37 @@ export function HtmlRenderDocument(props: {
       props.onContentHeight?.(height);
       return;
     }
-    if (document.activeElement !== frame || navigator.userActivation?.isActive === false) return;
+    if (
+      receiveFrameSelection(
+        frame,
+        event.data,
+        props.threadRef,
+        props.citationMessageId,
+        "html",
+        props.title,
+        props.citationRevision,
+      )
+    )
+      return;
+    if (frame.ownerDocument.activeElement !== frame) return;
+    const key = readHtmlRenderKeyDown(event.data);
+    // Escape does not grant transient user activation.
+    if (key?.key === "Escape") {
+      if (expandedImage === null) props.onUnhandledEscape?.();
+      return;
+    }
+    const view = frame.ownerDocument.defaultView ?? window;
+    if (view.navigator.userActivation?.isActive === false) return;
     const linkRequest = readHtmlRenderLinkRequest(event.data);
     if (linkRequest !== undefined) {
       open(linkRequest.url, linkRequest);
       frame.contentWindow?.postMessage(htmlRenderResult(linkRequest.id), "*");
       return;
     }
-    const key = readHtmlRenderKeyDown(event.data);
     if (key !== undefined) {
       if (isShortcut(key)) {
         frame.dispatchEvent(
-          new KeyboardEvent("keydown", { ...key, bubbles: true, cancelable: true }),
+          new view.KeyboardEvent("keydown", { ...key, view, bubbles: true, cancelable: true }),
         );
       }
       return;
@@ -436,6 +476,7 @@ export function HtmlRenderDocument(props: {
       setExpandedImage({ images: [...imageRequest.images], index: imageRequest.index });
     }
   });
+  const accepted = useEffectEvent(() => props.onCitationAccepted?.());
   // Attach at commit because a fast page may post its initial height before passive effects run.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- attaches a window message listener for the iframe at commit, before its first height post
   useLayoutEffect(() => {
@@ -444,22 +485,39 @@ export function HtmlRenderDocument(props: {
     const onMessage = (event: MessageEvent) => {
       if (event.source === frame.contentWindow) onFrameMessage(frame, event);
     };
-    window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
-  }, []);
+    // A frame in a thread pop-out posts to the pop-out's window.
+    const view = frame.ownerDocument.defaultView ?? window;
+    view.addEventListener("message", onMessage);
+    const detach = attachFrameSelection(frame, () => accepted());
+    return () => {
+      detach();
+      view.removeEventListener("message", onMessage);
+    };
+  }, [frameRef]);
   return (
     <>
       <iframe
         ref={frameRef}
+        data-quote-frame={props.citationMessageId ? "html" : undefined}
+        data-quote-message={props.citationMessageId}
+        data-quote-revision={props.citationRevision}
         src={src}
         title={props.title}
         // Never allow-same-origin: the opaque origin keeps the page out of the app's session.
         sandbox="allow-scripts allow-forms"
         // Lets a page's video or image viewer take the screen.
         allow="fullscreen"
-        loading="lazy"
-        onLoad={() => {
+        loading={props.onUnhandledEscape === undefined ? "lazy" : "eager"}
+        onLoad={(event) => {
           setLoaded(true);
+          const frame = event.currentTarget;
+          // A navigation can leave the frame element focused while keys still go to the old document.
+          if (
+            props.onUnhandledEscape !== undefined &&
+            frame.ownerDocument.activeElement === frame
+          ) {
+            frame.contentWindow?.focus();
+          }
           // Covers a theme change that landed while the page was loading.
           postTheme();
           postShortcuts();

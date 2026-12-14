@@ -7,7 +7,9 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { extractedTextPath } from "../attachmentPaths.ts";
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import { rpcAuthorizationError } from "../auth/RpcAuthorization.ts";
 import * as ServerConfig from "../config.ts";
@@ -15,8 +17,10 @@ import * as Orchestrator from "./Orchestrator.ts";
 
 import * as AttachmentClaims from "./AttachmentClaims.ts";
 import { isProviderSignOutPrompt } from "./CommandPolicy.ts";
+import { ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import * as ThreadTimerService from "../threadTimer/ThreadTimerService.ts";
 
 // These failures precede commitCommand; generic dispatch errors can follow commits and remain ambiguous.
 function dispatchWasNotAccepted(
@@ -30,9 +34,11 @@ function dispatchWasNotAccepted(
     case "OrchestratorCommandPreviouslyRejectedError":
     case "OrchestratorCommandIdConflictError":
     case "OrchestratorSubagentThreadReadOnlyError":
+    case "OrchestratorThreadMovedError":
     case "OrchestratorThreadAboveModeLimitError":
     case "OrchestratorProviderSelectionBusyError":
     case "OrchestratorRuntimeModeAboveCeilingError":
+    case "OrchestratorSteerBlockedByQuestionError":
     case "ThreadManagementProviderInstanceDisabledError":
     case "ThreadManagementWorktreeRestoreError":
       return true;
@@ -55,7 +61,7 @@ const releaseUnusedClaims = Effect.fn("ThreadMessageIntake.releaseUnusedClaims")
         attachmentsDir: config.attachmentsDir,
         attachment,
       });
-      return path ? [path, `${path}.txt`] : [];
+      return path ? [path, extractedTextPath(path)] : [];
     }),
   );
   yield* AttachmentClaims.releaseClaimedAttachments(
@@ -73,19 +79,26 @@ const withGuestAttachments = Effect.fn("ThreadMessageIntake.withGuestAttachments
 ) {
   if (command.guestMessageId === undefined) return command;
   const threads = yield* ThreadManagement.ThreadManagementService;
-  // Only the thread record is needed; the window keeps the read small.
-  const { projection } = yield* threads
-    .getThreadSnapshotWindow(command.threadId, { rowLimit: 1 })
-    .pipe(
-      Effect.mapError(
-        (cause) =>
-          new AttachmentClaims.AttachmentClaimError({
-            message: "Failed to read the guest message.",
-            cause,
-          }),
-      ),
-    );
-  const message = projection.thread.guestShare?.messages.find(
+  const { threadId } = command;
+  const { thread } = yield* threads.getThreadRecords(threadId, []).pipe(
+    // Record reads include deleted threads. Keep the snapshot's not-found error for them.
+    Effect.filterOrFail(
+      ({ thread }) => thread.deletedAt === null,
+      () =>
+        new Orchestrator.OrchestratorProjectionError({
+          threadId,
+          cause: new ProjectionStoreThreadNotFoundError({ threadId }),
+        }),
+    ),
+    Effect.mapError(
+      (cause) =>
+        new AttachmentClaims.AttachmentClaimError({
+          message: "Failed to read the guest message.",
+          cause,
+        }),
+    ),
+  );
+  const message = thread.guestShare?.messages.find(
     (candidate) => candidate.id === command.guestMessageId && candidate.status === "pending",
   );
   return { ...command, attachments: message?.attachments ?? [] };
@@ -138,6 +151,29 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
         ? yield* withQueuedAttachmentsOnSignOutText(incoming)
         : incoming;
   const threads = yield* ThreadManagement.ThreadManagementService;
+  if (command.type === "message.dispatch" && command.attachments.length === 0) {
+    const threadTimerOpt = yield* Effect.serviceOption(ThreadTimerService.ThreadTimerService);
+    if (Option.isSome(threadTimerOpt)) {
+      const handled = yield* threadTimerOpt.value
+        .handleSlashCommand({
+          threadId: command.threadId,
+          text: command.text,
+          commandId: command.commandId,
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new AttachmentClaims.AttachmentClaimError({
+                message: "Failed to handle /timer command.",
+                cause,
+              }),
+          ),
+        );
+      if (handled.handled) {
+        return handled.dispatch;
+      }
+    }
+  }
   if (command.type === "runtime-request.respond" && command.attachmentsByQuestionId) {
     const config = yield* ServerConfig.ServerConfig;
     const incomingByQuestionId = command.attachmentsByQuestionId;

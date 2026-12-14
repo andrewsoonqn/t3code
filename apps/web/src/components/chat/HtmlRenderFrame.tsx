@@ -1,6 +1,8 @@
-import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
+import type { EnvironmentId, MessageId, ScopedThreadRef } from "@t3tools/contracts";
 import {
   HTML_RENDER_COLUMN_WIDTH,
+  HTML_RENDER_FULLSCREEN_PARAM,
+  HTML_RENDER_SELECTION_PARAM,
   htmlRenderFileName,
   htmlRenderFrameHeight,
   type HtmlRenderReference,
@@ -35,6 +37,7 @@ function rememberContentHeight(attachmentId: string, height: number) {
 }
 
 export function HtmlRenderFrame(props: {
+  readonly citationMessageId: MessageId;
   readonly environmentId: EnvironmentId;
   readonly htmlRender: HtmlRenderReference;
   readonly threadRef: ScopedThreadRef | undefined;
@@ -66,7 +69,9 @@ export function HtmlRenderFrame(props: {
   const [loaded, setLoaded] = useState<{ src: string; expiresAt: number } | null>(null);
   const assetUrl = useLongLivedAssetUrl(loaded === null ? props.environmentId : null, resource);
   if (loaded === null && assetUrl._tag === "Success") {
-    setLoaded({ src: assetUrl.url, expiresAt: assetUrl.expiresAt });
+    const url = new URL(assetUrl.url, window.location.href);
+    url.searchParams.set(HTML_RENDER_SELECTION_PARAM, "");
+    setLoaded({ src: url.href, expiresAt: assetUrl.expiresAt });
   }
   const src = loaded?.src ?? null;
   const failed = loaded === null && assetUrl._tag === "Failure";
@@ -88,6 +93,8 @@ export function HtmlRenderFrame(props: {
       {src !== null ? (
         <>
           <HtmlRenderDocument
+            citationMessageId={props.citationMessageId}
+            citationRevision={attachmentId}
             src={src}
             title={title}
             threadRef={props.threadRef}
@@ -103,7 +110,7 @@ export function HtmlRenderFrame(props: {
             <SharedTooltipTrigger
               render={
                 <Button
-                  aria-label={gt("Open full screen")}
+                  aria-label={gt`Open full screen`}
                   size="icon-xs"
                   variant="glass"
                   onClick={async () => {
@@ -111,12 +118,16 @@ export function HtmlRenderFrame(props: {
                       loaded !== null && loaded.expiresAt - Date.now() > MIN_URL_LIFE_MS
                         ? src
                         : await refresh().catch(() => null);
-                    if (url !== null) setExpandedSrc(url);
-                    else
+                    if (url !== null) {
+                      const fullscreenUrl = new URL(url, window.location.href);
+                      fullscreenUrl.searchParams.set(HTML_RENDER_SELECTION_PARAM, "");
+                      fullscreenUrl.searchParams.set(HTML_RENDER_FULLSCREEN_PARAM, "");
+                      setExpandedSrc(fullscreenUrl.href);
+                    } else
                       toastManager.add({
                         type: "error",
-                        title: gt("Page unavailable"),
-                        description: gt("Reconnect to the environment and try again."),
+                        title: gt`Page unavailable`,
+                        description: gt`Reconnect to the environment and try again.`,
                       });
                   }}
                 />
@@ -133,6 +144,7 @@ export function HtmlRenderFrame(props: {
           </div>
           {expandedSrc !== null ? (
             <HtmlRenderDialog
+              citationMessageId={props.citationMessageId}
               src={expandedSrc}
               htmlRender={props.htmlRender}
               threadRef={props.threadRef}

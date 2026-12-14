@@ -1,6 +1,10 @@
 import { expect, it } from "vite-plus/test";
 
-import { compactionBlocksSteering, composerRunsDraftLocally } from "./composerDispatch.ts";
+import {
+  compactionBlocksSteering,
+  composerRunsDraftLocally,
+  parseFusionCommand,
+} from "./composerDispatch.ts";
 
 it("blocks steering for explicit compaction, and for automatic compaction unless the provider takes steers then", () => {
   const during = (
@@ -62,11 +66,23 @@ it("treats only the commands the composer runs itself as local", () => {
     usageLimits: true,
     codexFeedback: true,
     freshSession: true,
+    fusion: true,
   };
-  for (const text of ["/btw why?", "/usage-limits", "/feedback slow", "/clear"]) {
+  for (const text of [
+    "/btw why?",
+    "/usage-limits",
+    "/feedback slow",
+    "/clear",
+    "/fusion",
+    "/fusion on",
+    "/fusion off",
+  ]) {
     expect(composerRunsDraftLocally({ ...all, text })).toBe(true);
     expect(composerRunsDraftLocally({ ...none, text })).toBe(false);
   }
+  expect(parseFusionCommand("/fusion off")?.enabled).toBe(false);
+  expect(parseFusionCommand(" /FUSION ON ")?.enabled).toBe(true);
+  expect(parseFusionCommand("/fusion on this project")).toBeNull();
   expect(composerRunsDraftLocally({ ...all, text: "fix the bug" })).toBe(false);
   expect(composerRunsDraftLocally({ ...all, holdsOnlyText: false, text: "/clear" })).toBe(false);
   expect(composerRunsDraftLocally({ ...all, holdsOnlyText: false, text: "/side why?" })).toBe(true);

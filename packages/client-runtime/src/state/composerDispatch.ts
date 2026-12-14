@@ -55,20 +55,31 @@ export function alternateComposerDispatchAction(
   }) as ActiveTurnComposerAction;
 }
 
+export function parseFusionCommand(text: string) {
+  const match = /^\/fusion(?:[ \t]+(on|off))?$/i.exec(text.trim());
+  if (!match) return null;
+  return { enabled: match[1] === undefined ? undefined : match[1].toLowerCase() === "on" };
+}
+
 /** The composer runs these drafts itself, so they never queue for or steer a running turn. */
 export function composerRunsDraftLocally(input: {
   readonly text: string;
+  /** The text a send reads `/feedback` and `/clear` from, when it strips more than `text`. */
+  readonly commandText?: string;
   readonly holdsOnlyText: boolean;
   readonly sideChat: boolean;
   readonly usageLimits: boolean;
   readonly codexFeedback: boolean;
   readonly freshSession: boolean;
+  readonly fusion?: boolean;
 }): boolean {
   if (input.sideChat && parseSideChatCommand(input.text) !== null) return true;
   if (!input.holdsOnlyText) return false;
+  const commandText = input.commandText ?? input.text;
   return (
     (input.usageLimits && isUsageLimitsCommand(input.text)) ||
-    (input.codexFeedback && parseCodexFeedbackCommand(input.text) !== null) ||
-    (input.freshSession && isClearComposerCommand(input.text))
+    (input.codexFeedback && parseCodexFeedbackCommand(commandText) !== null) ||
+    (input.fusion === true && parseFusionCommand(commandText) !== null) ||
+    (input.freshSession && isClearComposerCommand(commandText))
   );
 }

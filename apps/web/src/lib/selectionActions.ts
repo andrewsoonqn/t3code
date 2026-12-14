@@ -1,28 +1,43 @@
-export type SelectionActionPoint = { x: number; y: number };
+export type SelectionReleasePoint = { x: number; y: number };
 
 export const SELECTION_MULTI_CLICK_INTERVAL_MS = 500;
 const SELECTION_SCROLL_SETTLE_MS = 150;
+const SELECTION_TOOLBAR_GAP = 6;
+const SELECTION_TOOLBAR_MARGIN = 8;
 
-export function resolveSelectionActionPosition(options: {
-  bounds: { left: number; top: number; width: number; height: number };
-  selectionRect: { right: number; bottom: number } | null;
-  pointer: SelectionActionPoint | null;
+type SelectionToolbarSpace = {
+  bounds: SelectionRect;
   viewport: { width: number; height: number };
-}): SelectionActionPoint {
-  const { bounds, selectionRect, pointer, viewport } = options;
-  const preferred = pointer ?? {
-    x: selectionRect?.right ?? bounds.left + bounds.width - 140,
-    y: selectionRect ? selectionRect.bottom + 4 : bounds.top + 12,
-  };
+};
+
+/** The widest a selection toolbar can be inside the visible part of `bounds`. */
+export function resolveSelectionToolbarMaxWidth({ bounds, viewport }: SelectionToolbarSpace) {
+  const width = Math.min(bounds.right, viewport.width) - Math.max(bounds.left, 0);
+  return Math.max(0, width - 2 * SELECTION_TOOLBAR_MARGIN);
+}
+
+/**
+ * Places a selection toolbar above the supplied anchor. The toolbar goes below
+ * the selection when there is no room above, and stays inside `bounds` and the window.
+ */
+export function resolveSelectionToolbarPosition(
+  options: SelectionToolbarSpace & {
+    selection: { top: number; bottom: number };
+    anchorLeft: number;
+    size: { width: number; height: number };
+  },
+) {
+  const { bounds, selection, anchorLeft, size, viewport } = options;
+  const minLeft = Math.max(bounds.left, 0) + SELECTION_TOOLBAR_MARGIN;
+  const maxLeft = Math.min(bounds.right, viewport.width) - SELECTION_TOOLBAR_MARGIN - size.width;
+  const minTop = Math.max(bounds.top, 0) + SELECTION_TOOLBAR_MARGIN;
+  const maxTop = Math.min(bounds.bottom, viewport.height) - SELECTION_TOOLBAR_MARGIN - size.height;
+  const above = Math.max(selection.top, bounds.top) - SELECTION_TOOLBAR_GAP - size.height;
+  const below = Math.min(selection.bottom, bounds.bottom) + SELECTION_TOOLBAR_GAP;
+  const y = above >= minTop ? above : below <= maxTop ? below : minTop;
   return {
-    x: Math.max(
-      8,
-      Math.min(Math.max(bounds.left, preferred.x), bounds.left + bounds.width, viewport.width - 8),
-    ),
-    y: Math.max(
-      8,
-      Math.min(Math.max(bounds.top, preferred.y), bounds.top + bounds.height, viewport.height - 8),
-    ),
+    x: Math.max(minLeft, Math.min(anchorLeft, maxLeft)),
+    y: Math.max(minTop, Math.min(y, maxTop)),
   };
 }
 
@@ -55,12 +70,11 @@ export function observeSelectionActions({
   getActionElement?: () => HTMLElement | null;
   restoreAfterScroll?: boolean;
   /**
-   * Show double- and triple-click selections at once instead of waiting out the multi-click
-   * interval. Their pointer is withheld so the action anchors below the selection, clear of
-   * the spot where a following click lands.
+   * Show each completed selection at once instead of waiting out the multi-click
+   * interval. The action must then sit clear of the spot where a following click lands.
    */
   immediateMultiClick?: boolean;
-  onSelection: (pointer: SelectionActionPoint | null) => void;
+  onSelection: (release?: SelectionReleasePoint) => void;
   onDismiss: (reason: "interaction" | "cancel") => void;
 }) {
   const document = element.ownerDocument;
@@ -69,7 +83,8 @@ export function observeSelectionActions({
   let gestureActive = false;
   let dismissed = false;
   let restorable = false;
-  let pointer: SelectionActionPoint | null = null;
+  let wordRelease: SelectionReleasePoint | undefined;
+  let extendingWord = false;
   let timer: number | null = null;
   let frame: number | null = null;
 
@@ -83,8 +98,9 @@ export function observeSelectionActions({
   };
   const cancel = () => {
     cancelPending();
+    wordRelease = undefined;
+    extendingWord = false;
     pointerDown = gestureActive = false;
-    pointer = null;
     dismissed = true;
     restorable = false;
   };
@@ -96,14 +112,14 @@ export function observeSelectionActions({
     cancel();
     onDismiss("interaction");
   };
-  const schedule = (delay: number) => {
+  const schedule = (delay: number, release?: SelectionReleasePoint) => {
     restorable = true;
     cancelPending();
     timer = view.setTimeout(() => {
       timer = null;
       frame = view.requestAnimationFrame(() => {
         frame = null;
-        onSelection(pointer);
+        onSelection(release);
       });
     }, delay);
   };
@@ -119,9 +135,29 @@ export function observeSelectionActions({
     gestureActive = false;
     dismissed = true;
     restorable = false;
-    pointer = null;
+    extendingWord = false;
+    // Pointer events have no click count. Let the following mousedown distinguish a
+    // third click from a new gesture before removing the visible word toolbar.
+    if (
+      inside &&
+      pointerDown &&
+      immediateMultiClick &&
+      event.pointerType === "mouse" &&
+      wordRelease &&
+      getActionElement?.()
+    )
+      return;
+    wordRelease = undefined;
     if (inside) onDismiss("interaction");
     else if (getActionElement?.()) onDismiss("cancel");
+  };
+  const onMouseDown = (event: MouseEvent) => {
+    if (!wordRelease || !pointerDown || isActionTarget(event.target)) return;
+    extendingWord = event.detail === 3;
+    if (!extendingWord) {
+      wordRelease = undefined;
+      onDismiss("interaction");
+    }
   };
   const onSelectionStart = (event: PointerEvent) => {
     if (!event.isPrimary) return;
@@ -139,18 +175,28 @@ export function observeSelectionActions({
     pointerDown = false;
     if (!gestureActive) return;
     gestureActive = false;
-    const multiClick = event.detail >= 2;
-    pointer = multiClick && immediateMultiClick ? null : { x: event.clientX, y: event.clientY };
-    schedule(multiClick && !immediateMultiClick ? SELECTION_MULTI_CLICK_INTERVAL_MS : 0);
+    const point = { x: event.clientX, y: event.clientY };
+    const release = extendingWord ? wordRelease : point;
+    wordRelease = immediateMultiClick && event.detail === 2 ? point : undefined;
+    extendingWord = false;
+    schedule(
+      event.detail >= 2 && !immediateMultiClick ? SELECTION_MULTI_CLICK_INTERVAL_MS : 0,
+      release,
+    );
   };
   const onKeyDown = (event: KeyboardEvent) => {
+    if (event.currentTarget === document && event.composedPath().includes(element)) return;
     if (isActionTarget(event.target) && event.key !== "Escape") return;
     if (event.key === "Escape") {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (getActionElement?.()) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
       dismiss();
     } else if (!pointerDown) {
       cancelPending();
       gestureActive = false;
-      pointer = null;
       dismissed = false;
     }
   };
@@ -162,7 +208,6 @@ export function observeSelectionActions({
     cancelPending();
     // Autoscroll during a drag must not cancel that gesture's eventual release.
     if (!pointerDown) {
-      pointer = null;
       if (restoreAfterScroll && !dismissed && restorable) schedule(SELECTION_SCROLL_SETTLE_MS);
       else dismissed = true;
     }
@@ -171,9 +216,11 @@ export function observeSelectionActions({
 
   document.addEventListener("pointerdown", onPointerDown, true);
   element.addEventListener("pointerdown", onSelectionStart);
+  element.addEventListener("mousedown", onMouseDown, true);
   view.addEventListener("pointerup", onPointerUp);
   view.addEventListener("mouseup", onMouseUp);
   view.addEventListener("pointercancel", dismiss);
+  element.addEventListener("keydown", onKeyDown);
   document.addEventListener("keydown", onKeyDown);
   document.addEventListener("focusin", onFocusIn);
   element.addEventListener("contextmenu", onContextMenu, true);
@@ -189,7 +236,7 @@ export function observeSelectionActions({
     selectionChanged() {
       if (isActionTarget(document.activeElement)) return;
       if (pointerDown || gestureActive) {
-        onDismiss("cancel");
+        if (!extendingWord) onDismiss("cancel");
       } else if (!dismissed && timer === null && frame === null) {
         schedule(0);
       }
@@ -198,9 +245,11 @@ export function observeSelectionActions({
       cancel();
       document.removeEventListener("pointerdown", onPointerDown, true);
       element.removeEventListener("pointerdown", onSelectionStart);
+      element.removeEventListener("mousedown", onMouseDown, true);
       view.removeEventListener("pointerup", onPointerUp);
       view.removeEventListener("mouseup", onMouseUp);
       view.removeEventListener("pointercancel", dismiss);
+      element.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("focusin", onFocusIn);
       element.removeEventListener("contextmenu", onContextMenu, true);

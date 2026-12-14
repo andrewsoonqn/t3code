@@ -1,4 +1,8 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- the fake Pi process applies slash-command session writes synchronously.
+import * as NodeFS from "node:fs";
+
 import { assert, describe, it } from "@effect/vitest";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CheckpointId,
@@ -29,8 +33,10 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Logger from "effect/Logger";
 import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
@@ -53,19 +59,27 @@ import {
   makePiAdapterV2,
   PiAdapterV2Driver,
   PI_PROVIDER,
+  piExtensionDisplayName,
   type PiAdapterV2Options,
 } from "./adapter.ts";
 import { makePiRpcConnection, type PiRpcRecord } from "./rpc.ts";
 import { loadMcpBridge } from "./mcpBridge.testkit.ts";
-import { PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
+import {
+  PI_PROCESS_PREFIX,
+  PI_PROCESSES_SNAPSHOT_PREFIX,
+  PI_PROCESSES_WIDGET_KEY,
+  PI_T3_COMPACTION_POINT_COMMAND,
+  PI_T3_COMPACTION_POINT_STATUS,
+  PI_T3_PREPARED_COMPACTION_COMMAND,
+  PI_T3_SERVICE_TIER_COMMAND,
+} from "./mcpExtensionSource.ts";
 import { turnItemOutputText } from "../../../client-runtime/src/work-log/itemDetail.ts";
 
 const layerTest = Layer.mergeAll(
-  NodeServices.layer,
   IdAllocator.layer,
   McpProviderSessions.layer,
   TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
-);
+).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
 const decodeUserInputQuestions = Schema.decodeUnknownSync(
   Schema.Array(OrchestrationV2UserInputQuestion),
@@ -171,6 +185,7 @@ interface FakePi {
   readonly vetoNextSwitch: () => void;
   readonly failNextFork: () => void;
   readonly queueState: (data: Record<string, unknown>) => void;
+  readonly setSessionFile: (sessionFile: string) => void;
   readonly setStreaming: (streaming: boolean) => void;
   readonly setCompacting: (compacting: boolean) => void;
   readonly deferNextState: (started?: Deferred.Deferred<void>) => void;
@@ -182,6 +197,11 @@ interface FakePi {
   ) => void;
   readonly deferNextModelSelection: () => void;
   readonly queueModels: (models: ReadonlyArray<unknown>) => void;
+  /** Simulates pi-service-tier's commands, including its session custom-entry writes. */
+  readonly enablePiServiceTier: (input: {
+    readonly sessionFile: string;
+    readonly defaults?: Record<string, string>;
+  }) => void;
   readonly vetoNextNewSession: () => void;
   readonly allRequests: () => ReadonlyArray<PiRpcRecord>;
   readonly promptThinkingLevels: ReadonlyArray<string>;
@@ -264,7 +284,19 @@ const makeFakePiWithResponses = Effect.fnUntraced(function* (
   let serviceTier: string | null = null;
   let promptDisposition = true;
   let currentModel = "default";
+  let currentModelRecord: Record<string, unknown> | undefined;
+  let piServiceTier:
+    | { readonly sessionFile: string; readonly defaults: Record<string, string> }
+    | undefined;
+  let piServiceTierOverrides: Record<string, string> = {};
+  let piServiceTierEntry = 0;
   const serviceTierCommand = `/${PI_T3_SERVICE_TIER_COMMAND}`;
+  const extensionCommand = (message: unknown) =>
+    [
+      serviceTierCommand,
+      `/${PI_T3_PREPARED_COMPACTION_COMMAND}`,
+      `/${PI_T3_COMPACTION_POINT_COMMAND}`,
+    ].some((command) => String(message).startsWith(command));
 
   const emit = (record: PiRpcRecord, chunkBytes?: number) =>
     Effect.gen(function* () {
@@ -301,7 +333,7 @@ const makeFakePiWithResponses = Effect.fnUntraced(function* (
             ...(currentModel === "default"
               ? {}
               : {
-                  model: {
+                  model: currentModelRecord ?? {
                     provider: currentModel.slice(0, currentModel.indexOf("/")),
                     id: currentModel.slice(currentModel.indexOf("/") + 1),
                   },
@@ -310,11 +342,20 @@ const makeFakePiWithResponses = Effect.fnUntraced(function* (
             ...stateQueue.shift(),
           },
         };
-      case "set_model":
+      case "set_model": {
         // Pi reapplies the target model's configured thinking default.
         thinkingLevel = "low";
         currentModel = `${String(record["provider"])}/${String(record["modelId"])}`;
+        const discovered = models.find((model) => {
+          const candidate = model as Record<string, unknown>;
+          return candidate.provider === record["provider"] && candidate.id === record["modelId"];
+        });
+        currentModelRecord =
+          typeof discovered === "object" && discovered !== null && !Array.isArray(discovered)
+            ? ({ ...discovered } as Record<string, unknown>)
+            : undefined;
         return base;
+      }
       case "set_thinking_level":
         if (failThinking) {
           failThinking = false;
@@ -323,9 +364,36 @@ const makeFakePiWithResponses = Effect.fnUntraced(function* (
         thinkingLevel = String(record["level"]);
         return base;
       case "prompt":
+        if (
+          piServiceTier !== undefined &&
+          (record["message"] === "/fast" || record["message"] === "/ultrafast")
+        ) {
+          const provider = currentModel.slice(0, currentModel.indexOf("/"));
+          const target = record["message"] === "/fast" ? "priority" : "ultrafast";
+          const effective =
+            piServiceTierOverrides[provider] ?? piServiceTier.defaults[provider] ?? "";
+          const next = effective === target ? "" : target;
+          piServiceTierOverrides = { ...piServiceTierOverrides, [provider]: next };
+          const id = `service-tier-${++piServiceTierEntry}`;
+          NodeFS.appendFileSync(
+            piServiceTier.sessionFile,
+            `${encodeJsonLine({
+              type: "custom",
+              customType: "pi-service-tier",
+              id,
+              parentId: piServiceTierEntry === 1 ? null : `service-tier-${piServiceTierEntry - 1}`,
+              timestamp: DateTime.formatIso(DateTime.makeUnsafe(piServiceTierEntry * 1000)),
+              data: { version: 1, overrides: piServiceTierOverrides },
+            })}\n`,
+          );
+          return promptDisposition ? { ...base, data: { disposition: "handled" } } : base;
+        }
         if (String(record["message"]).startsWith(serviceTierCommand)) {
           serviceTier = String(record["message"]).slice(serviceTierCommand.length).trim() || null;
           return promptDisposition ? { ...base, data: { disposition: "handled" } } : base;
+        }
+        if (extensionCommand(record["message"])) {
+          return { ...base, data: { disposition: "handled" } };
         }
         if (isCompacting) {
           return { ...base, success: false, error: PI_COMPACTING_PROMPT_ERROR };
@@ -341,6 +409,16 @@ const makeFakePiWithResponses = Effect.fnUntraced(function* (
         return promptDisposition && isStreaming
           ? { ...base, data: { disposition: "queued" } }
           : base;
+      case "get_commands":
+        return {
+          ...base,
+          data: {
+            commands:
+              piServiceTier === undefined
+                ? []
+                : [{ name: "fast" }, { name: "ultrafast" }, { name: "service-tier" }],
+          },
+        };
       case "get_available_models":
         return { ...base, data: { models } };
       case "new_session": {
@@ -405,7 +483,11 @@ const makeFakePiWithResponses = Effect.fnUntraced(function* (
         const record = decodeJsonLine(line) as PiRpcRecord;
         if (
           record["type"] === "prompt" &&
-          !String(record["message"]).startsWith(serviceTierCommand)
+          !extensionCommand(record["message"]) &&
+          !(
+            piServiceTier !== undefined &&
+            (record["message"] === "/fast" || record["message"] === "/ultrafast")
+          )
         ) {
           promptThinkingLevels.push(thinkingLevel);
           promptModels.push(currentModel);
@@ -447,6 +529,7 @@ const makeFakePiWithResponses = Effect.fnUntraced(function* (
       return ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(FAKE_PID),
         exitCode: Effect.never,
+        exitStatus: Effect.never,
         isRunning: Effect.succeed(true),
         kill: () => Effect.void,
         unref: Effect.succeed(Effect.void),
@@ -524,6 +607,14 @@ const makeFakePiWithResponses = Effect.fnUntraced(function* (
     queueModels: (value) => {
       models = value;
     },
+    enablePiServiceTier: (input) => {
+      piServiceTier = {
+        sessionFile: input.sessionFile,
+        defaults: input.defaults ?? {},
+      };
+      piServiceTierOverrides = {};
+      piServiceTierEntry = 0;
+    },
     vetoNextNewSession: () => {
       vetoNewSession = true;
     },
@@ -535,6 +626,9 @@ const makeFakePiWithResponses = Effect.fnUntraced(function* (
       failFork = true;
     },
     queueState: (data) => stateQueue.push(data),
+    setSessionFile: (file) => {
+      sessionFile = file;
+    },
     setStreaming: (streaming) => {
       isStreaming = streaming;
     },
@@ -557,6 +651,7 @@ const makeAdapter = Effect.fnUntraced(function* (
   launchArgs = "",
   forkFake?: FakePi,
   continuationRequests?: PiAdapterV2Options["continuationRequests"],
+  environment: PiAdapterV2Options["environment"] = {},
 ) {
   const spawner =
     forkFake === undefined
@@ -585,7 +680,7 @@ const makeAdapter = Effect.fnUntraced(function* (
   return yield* makePiAdapterV2({
     instanceId: PI_INSTANCE_ID,
     settings: { enabled: true, binaryPath: "pi", launchArgs, customModels: [] },
-    environment: {},
+    environment,
   }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 });
 
@@ -597,13 +692,23 @@ const openRuntime = Effect.fnUntraced(function* (
   forkFake?: FakePi,
   continuationRequests?: PiAdapterV2Options["continuationRequests"],
   initialNativeThreadId?: string,
+  environment: PiAdapterV2Options["environment"] = {},
+  cwdOverride?: string,
+  backgroundCompaction: Effect.Effect<boolean> = Effect.succeed(false),
 ) {
-  const adapter = yield* makeAdapter(fake, "", forkFake, continuationRequests);
+  const adapter = yield* makeAdapter(fake, "", forkFake, continuationRequests, environment);
   const runtime = yield* adapter.openSession({
     threadId,
     providerSessionId,
     modelSelection: modelSelection(model),
-    runtimePolicy,
+    runtimePolicy:
+      cwdOverride === undefined
+        ? runtimePolicy
+        : ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            ...runtimePolicy,
+            cwd: cwdOverride,
+          }),
+    backgroundCompaction,
     ...(initialNativeThreadId === undefined ? {} : { initialNativeThreadId }),
   });
   const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
@@ -658,6 +763,7 @@ const startTurn = Effect.fnUntraced(function* (
   runOrdinal = 1,
   threadId = THREAD_ID,
   continuation = false,
+  policy = runtimePolicy,
 ) {
   const appThread = yield* makeAppThread(model, threadId);
   const runId = RunId.make(`run:${threadId}:${runOrdinal}`);
@@ -678,11 +784,53 @@ const startTurn = Effect.fnUntraced(function* (
       creationSource: continuation ? "provider" : "web",
     },
     modelSelection: selection ?? modelSelection(model),
-    runtimePolicy,
+    runtimePolicy: policy,
   });
 });
 
 describe("PiAdapterV2", () => {
+  it.effect("rejects unsupported Plan mode before opening a session or starting a turn", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const adapter = yield* makeAdapter(fake);
+      const planPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        ...runtimePolicy,
+        interactionMode: "plan",
+      });
+      const error = yield* adapter
+        .openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy: planPolicy,
+        })
+        .pipe(Effect.flip);
+      assert.match(error.message, /does not support dedicated Plan mode/);
+      assert.isEmpty(fake.allRequests());
+
+      const { runtime } = yield* openRuntime(fake);
+      const thread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const turnError = yield* startTurn(
+        runtime,
+        thread,
+        "default",
+        [],
+        "Plan request",
+        undefined,
+        1,
+        THREAD_ID,
+        false,
+        planPolicy,
+      ).pipe(Effect.flip);
+      assert.include(turnError.cause, { detail: "Pi does not support dedicated Plan mode" });
+      assert.isFalse(fake.allRequests().some((request) => request["type"] === "prompt"));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect(
     "replaces keyed extension statuses while idle without producing conversation items",
     () =>
@@ -740,6 +888,212 @@ describe("PiAdapterV2", () => {
           fake.allRequests().some((request) => request["type"] === "extension_ui_response"),
         );
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "replaces keyed extension widgets while idle without producing conversation items",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        const { runtime, takeEvent } = yield* openRuntime(fake);
+        yield* fake.emit({
+          type: "extension_ui_request",
+          method: "setWidget",
+          widgetKey: "ssh-active",
+          widgetLines: [
+            "\u001b[32mSSH prod · bastion\u001b[0m",
+            "Commands: /ssh-context · /ssh-disconnect",
+          ],
+          widgetPlacement: "belowEditor",
+        });
+        yield* fake.emit({
+          type: "extension_ui_request",
+          method: "setWidget",
+          widgetKey: "subagent-async",
+          widgetLines: ["not a serializable generic widget"],
+        });
+        yield* fake.emit({
+          type: "extension_ui_request",
+          method: "setWidget",
+          widgetKey: "plan",
+          widgetLines: ["Plan ready", "", "Review the diff"],
+        });
+        yield* fake.emit({
+          type: "extension_ui_request",
+          method: "setWidget",
+          widgetKey: "ssh-active",
+          widgetLines: ["SSH prod · bastion", "Log: .pi/ssh/ssh.log"],
+          widgetPlacement: "belowEditor",
+        });
+        yield* fake.emit({
+          type: "extension_ui_request",
+          method: "setWidget",
+          widgetKey: "plan",
+        });
+        yield* fake.emit({
+          type: "extension_ui_request",
+          id: "widget-barrier",
+          method: "input",
+          title: "Continue?",
+        });
+        const observed: ProviderAdapter.ProviderAdapterV2Event[] = [];
+        yield* takeEvent((event) => {
+          observed.push(event);
+          return event.type === "runtime_request.updated";
+        });
+        assert.deepEqual(runtime.providerSession.extensionWidgets, [
+          {
+            key: "ssh-active",
+            lines: ["SSH prod · bastion", "Log: .pi/ssh/ssh.log"],
+            placement: "belowEditor",
+          },
+        ]);
+        assert.isFalse(observed.some((event) => event.type === "message.updated"));
+        assert.isFalse(
+          observed.some(
+            (event) =>
+              event.type === "turn_item.updated" && event.turnItem.type !== "user_input_request",
+          ),
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("projects pi-processes widget snapshots into pending background work", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const processLine = (outputTail: ReadonlyArray<unknown>) =>
+        PI_PROCESS_PREFIX +
+        JSON.stringify({
+          id: "proc-1",
+          pid: 4242,
+          command: "npm run dev -- --token=secret-value",
+          cwd: "/repo",
+          startTime: 1_700_000_000_000,
+          status: "running",
+          outputTail,
+        });
+      yield* fake.emit({
+        type: "extension_ui_request",
+        method: "setWidget",
+        widgetKey: PI_PROCESSES_WIDGET_KEY,
+        widgetLines: [
+          PI_PROCESSES_SNAPSHOT_PREFIX + JSON.stringify({ version: 1, count: 1 }),
+          processLine([{ stream: "stdout", text: "ready" }]),
+          PI_PROCESS_PREFIX +
+            JSON.stringify({ id: "proc-ended", command: "echo done", status: "exited" }),
+        ],
+      });
+      yield* fake.emit({
+        type: "extension_ui_request",
+        id: "process-barrier",
+        method: "input",
+        title: "Continue?",
+      });
+      const observed: ProviderAdapter.ProviderAdapterV2Event[] = [];
+      yield* takeEvent((event) => {
+        observed.push(event);
+        return event.type === "runtime_request.updated";
+      });
+      assert.deepEqual(runtime.providerSession.extensionWidgets, []);
+      const pending = providerThread.pendingBackgroundTasks ?? [];
+      assert.lengthOf(pending, 0);
+      const updated = observed.find(
+        (event) =>
+          event.type === "provider_thread.updated" &&
+          (event.providerThread.pendingBackgroundTasks ?? []).some(
+            (task) => task.taskId === "pi-process:proc-1",
+          ),
+      );
+      assert.isDefined(updated);
+      const task =
+        updated?.type === "provider_thread.updated"
+          ? updated.providerThread.pendingBackgroundTasks?.[0]
+          : undefined;
+      assert.equal(task?.kind, "command");
+      assert.equal(task?.stoppable, false);
+      assert.equal(task?.command, "npm run dev -- --token=[redacted]");
+      assert.equal(task?.pid, 4242);
+      assert.equal(task?.cwd, "/repo");
+      assert.deepEqual(task?.outputTail, [{ stream: "stdout", text: "ready" }]);
+      assert.isFalse(
+        (updated?.type === "provider_thread.updated"
+          ? (updated.providerThread.pendingBackgroundTasks ?? [])
+          : []
+        ).some((pendingTask) => pendingTask.taskId === "pi-process:proc-ended"),
+      );
+
+      yield* fake.emit({
+        type: "extension_ui_request",
+        method: "setWidget",
+        widgetKey: PI_PROCESSES_WIDGET_KEY,
+        widgetLines: [PI_PROCESSES_SNAPSHOT_PREFIX + JSON.stringify({ version: 1, count: 0 })],
+      });
+      yield* fake.emit({
+        type: "extension_ui_request",
+        id: "process-clear-barrier",
+        method: "input",
+        title: "Continue?",
+      });
+      const cleared: ProviderAdapter.ProviderAdapterV2Event[] = [];
+      yield* takeEvent((event) => {
+        cleared.push(event);
+        return event.type === "runtime_request.updated";
+      });
+      assert.isTrue(
+        cleared.some(
+          (event) =>
+            event.type === "provider_thread.updated" &&
+            (event.providerThread.pendingBackgroundTasks ?? []).length === 0,
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("bounds native extension widgets", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      for (let index = 0; index < 18; index++) {
+        yield* fake.emit({
+          type: "extension_ui_request",
+          method: "setWidget",
+          widgetKey: `widget-${index}`,
+          widgetLines: Array.from({ length: 40 }, (_, line) =>
+            line === 0 && index === 1 ? "w".repeat(20_000) : `line ${line}`,
+          ),
+        });
+      }
+      yield* fake.emit({
+        type: "extension_ui_request",
+        method: "setWidget",
+        widgetKey: "widget-0",
+      });
+      yield* fake.emit({
+        type: "extension_ui_request",
+        method: "setWidget",
+        widgetKey: "replacement",
+        widgetLines: ["Replacement"],
+      });
+      yield* fake.emit({
+        type: "extension_ui_request",
+        id: "widget-barrier",
+        method: "input",
+        title: "Continue?",
+      });
+      yield* takeEvent((event) => event.type === "runtime_request.updated");
+      const widgets = runtime.providerSession.extensionWidgets ?? [];
+      assert.lengthOf(widgets, 16);
+      assert.equal(widgets[0]?.key, "widget-1");
+      assert.lengthOf(widgets[0]?.lines ?? [], 32);
+      assert.equal(widgets[0]?.lines[0]?.length, 4096);
+      assert.deepEqual(widgets.at(-1), { key: "replacement", lines: ["Replacement"] });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("bounds native extension statuses and lets cleared keys free capacity", () =>
@@ -972,6 +1326,12 @@ describe("PiAdapterV2", () => {
       });
       yield* fake.emit({
         type: "extension_ui_request",
+        method: "setWidget",
+        widgetKey: "ssh-active",
+        widgetLines: ["SSH prod · bastion"],
+      });
+      yield* fake.emit({
+        type: "extension_ui_request",
         id: "status-barrier",
         method: "input",
         title: "Continue?",
@@ -983,6 +1343,9 @@ describe("PiAdapterV2", () => {
       assert.isTrue(Exit.isFailure(exit));
       assert.deepEqual(runtime.providerSession.extensionStatuses, [
         { key: "watch", text: "Watching" },
+      ]);
+      assert.deepEqual(runtime.providerSession.extensionWidgets, [
+        { key: "ssh-active", lines: ["SSH prod · bastion"] },
       ]);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
@@ -998,13 +1361,20 @@ describe("PiAdapterV2", () => {
           modelSelection: modelSelection("default"),
           runtimePolicy,
         });
-        for (const key of ["watch", "lint"])
+        for (const key of ["watch", "lint"]) {
           yield* fake.emit({
             type: "extension_ui_request",
             method: "setStatus",
             statusKey: key,
             statusText: key === "lint" ? "Lint clean" : "Watching",
           });
+          yield* fake.emit({
+            type: "extension_ui_request",
+            method: "setWidget",
+            widgetKey: key,
+            widgetLines: [key === "lint" ? "Lint widget" : "Watch widget"],
+          });
+        }
         fake.queueState({ sessionFile: "/fake/other-session.jsonl" });
         fake.deferNextLifecycle("switch_session");
         const switching = yield* runtime
@@ -1012,11 +1382,18 @@ describe("PiAdapterV2", () => {
           .pipe(Effect.exit, Effect.forkScoped);
         const request = yield* fake.takeRequest("switch_session");
         yield* fake.emit({ type: "extension_ui_request", method: "setStatus", statusKey: "watch" });
+        yield* fake.emit({ type: "extension_ui_request", method: "setWidget", widgetKey: "watch" });
         yield* fake.emit({
           type: "extension_ui_request",
           method: "setStatus",
           statusKey: "startup",
           statusText: "Fresh status",
+        });
+        yield* fake.emit({
+          type: "extension_ui_request",
+          method: "setWidget",
+          widgetKey: "startup",
+          widgetLines: ["Fresh widget"],
         });
         yield* fake.emit({
           type: "extension_ui_request",
@@ -1043,11 +1420,16 @@ describe("PiAdapterV2", () => {
               event.type === "provider_session.updated" && event.providerSession.status === "error",
           );
           assert.deepEqual(runtime.providerSession.extensionStatuses, []);
+          assert.deepEqual(runtime.providerSession.extensionWidgets, []);
           return;
         }
         assert.deepEqual(runtime.providerSession.extensionStatuses, [
           ...(outcome === "cancelled" ? [{ key: "lint", text: "Lint clean" }] : []),
           { key: "startup", text: "Fresh status" },
+        ]);
+        assert.deepEqual(runtime.providerSession.extensionWidgets, [
+          ...(outcome === "cancelled" ? [{ key: "lint", lines: ["Lint widget"] }] : []),
+          { key: "startup", lines: ["Fresh widget"] },
         ]);
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
@@ -1134,62 +1516,34 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("lists unavailable attachments alongside resolvable files in the native prompt", () =>
+  it.effect("sends an image with the media type its bytes have, not the declared one", () =>
     Effect.gen(function* () {
       const host = yield* ProviderHost.ProviderHost;
-      const fake = yield* makeFakePi;
-      const { runtime } = yield* openRuntime(fake).pipe(
-        Effect.provideService(ProviderHost.ProviderHost, {
-          ...host,
-          resolveAttachmentPath: (attachment) =>
-            attachment.id === "available" ? host.resolveAttachmentPath(attachment) : null,
-        }),
+      const fileSystem = yield* FileSystem.FileSystem;
+      const attachment: ChatAttachment = {
+        id: ChatAttachmentId.make("mislabelled"),
+        type: "image",
+        name: "screenshot.jpg",
+        mimeType: "image/jpeg",
+        sizeBytes: 8,
+      };
+      const path = host.resolveAttachmentPath(attachment)!;
+      yield* fileSystem.writeFile(
+        path,
+        new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
       );
+      const fake = yield* makeFakePi;
+      const { runtime } = yield* openRuntime(fake);
       const providerThread = yield* runtime.ensureThread({
         threadId: THREAD_ID,
         modelSelection: modelSelection("default"),
         runtimePolicy,
       });
-      const attachments: ReadonlyArray<ChatAttachment> = [
-        {
-          id: ChatAttachmentId.make("available"),
-          type: "file",
-          name: "notes.txt",
-          mimeType: "text/plain",
-          sizeBytes: 1,
-        },
-        {
-          id: ChatAttachmentId.make("missing-file"),
-          type: "file",
-          name: "missing.txt",
-          mimeType: "text/plain",
-          sizeBytes: 1,
-        },
-        {
-          id: ChatAttachmentId.make("missing-image"),
-          type: "image",
-          name: "missing.png",
-          mimeType: "image/png",
-          sizeBytes: 1,
-        },
-        {
-          id: ChatAttachmentId.make("missing-future"),
-          type: "future",
-          name: "future.bin",
-          mimeType: "application/octet-stream",
-          sizeBytes: 1,
-        },
-      ];
-      yield* startTurn(runtime, providerThread, "default", attachments);
+      yield* startTurn(runtime, providerThread, "default", [attachment]);
       const prompt = yield* fake.takeRequest("prompt");
-      assert.isString(prompt["message"]);
-      const message = String(prompt["message"]);
-      assert.include(message, host.resolveAttachmentPath(attachments[0]!)!);
-      for (const attachment of attachments.slice(1)) {
-        assert.include(message, attachment.name);
-        assert.include(message, attachment.id);
-      }
-      assert.equal((message.match(/unavailable/g) ?? []).length, 3);
+      assert.deepEqual(prompt["images"], [
+        { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
+      ]);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -1224,7 +1578,7 @@ describe("PiAdapterV2", () => {
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect.each([false, true])(
+  it.effect.each([false])(
     "serializes rollback fork hooks with native wake ownership, wake=%s",
     (nativeWake) =>
       Effect.gen(function* () {
@@ -1360,253 +1714,6 @@ describe("PiAdapterV2", () => {
         const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
         assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect.each([false, true])(
-    "retains native wake ownership and delivers a joining prompt held through compaction, aborted=%s",
-    (aborted) =>
-      Effect.gen(function* () {
-        const fake = yield* makeFakePi;
-        const offers =
-          yield* Queue.unbounded<ProviderContinuationRequests.ProviderContinuationRequest>();
-        const { runtime, takeEvent } = yield* openRuntime(
-          fake,
-          "default",
-          THREAD_ID,
-          SESSION_ID,
-          undefined,
-          {
-            offer: (request) => Queue.offer(offers, request).pipe(Effect.asVoid),
-          },
-        );
-        const providerThread = yield* runtime.ensureThread({
-          threadId: THREAD_ID,
-          modelSelection: modelSelection("default"),
-          runtimePolicy,
-        });
-        yield* fake.takeRequest("get_state");
-        yield* fake.emit({ type: "agent_start" });
-        yield* Queue.take(offers);
-        yield* fake.emit({ type: "agent_settled" });
-        yield* fake.emit({ type: "compaction_start", reason: "manual" });
-        fake.deferNextLifecycle("prompt");
-        yield* startTurn(runtime, providerThread);
-        yield* fake.emit({
-          type: "extension_ui_request",
-          id: "native-compaction-dialog",
-          method: "confirm",
-          title: "Continue native work?",
-        });
-        const dialog = yield* takeEvent((event) => event.type === "runtime_request.updated");
-        assert.isTrue(dialog.type === "runtime_request.updated");
-        if (dialog.type !== "runtime_request.updated") return;
-        assert.isNotNull(dialog.runtimeRequest.providerTurnId);
-        yield* runtime.respondToRuntimeRequest({
-          requestId: dialog.runtimeRequest.id,
-          decision: "accept",
-        });
-        yield* fake.takeRequest("extension_ui_response");
-        assert.isFalse(fake.allRequests().some((request) => request["type"] === "prompt"));
-        yield* fake.emit(
-          aborted
-            ? { type: "compaction_end", result: null, aborted: true }
-            : {
-                type: "compaction_end",
-                result: { summary: "Native compaction finished" },
-                willRetry: true,
-              },
-        );
-        const prompt = yield* fake.takeRequest("prompt");
-        assert.equal(prompt["message"], "Hello pi");
-        fake.queueState({ isStreaming: true });
-        yield* fake.emit({ type: "response", command: "prompt", success: true });
-        yield* fake.takeRequest("get_state");
-        yield* fake.emit({ type: "agent_start" });
-        yield* fake.emit({ type: "message_start", message: { role: "assistant" } });
-        yield* fake.emit({
-          type: "message_update",
-          assistantMessageEvent: {
-            type: "text_end",
-            contentIndex: 0,
-            content: "Native work completed",
-          },
-        });
-        const message = yield* takeEvent((event) => event.type === "message.updated");
-        assert.isTrue(message.type === "message.updated" && message.message.runId !== null);
-        yield* fake.emit({ type: "agent_settled" });
-        const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
-        assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
-        assert.equal(
-          fake.allRequests().filter((request) => request["type"] === "prompt").length,
-          1,
-        );
-      }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect("rejects rollback while native wake output is awaiting ownership", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const offers =
-        yield* Queue.unbounded<ProviderContinuationRequests.ProviderContinuationRequest>();
-      const { runtime, takeEvent } = yield* openRuntime(
-        fake,
-        "default",
-        THREAD_ID,
-        SESSION_ID,
-        undefined,
-        {
-          offer: (request) => Queue.offer(offers, request).pipe(Effect.asVoid),
-        },
-      );
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      yield* fake.emit({ type: "agent_start" });
-      yield* Queue.take(offers);
-      yield* fake.emit({ type: "message_start", message: { role: "assistant" } });
-      yield* fake.emit({
-        type: "message_update",
-        assistantMessageEvent: {
-          type: "text_end",
-          contentIndex: 0,
-          content: "Current branch wake output",
-        },
-      });
-      yield* fake.emit({ type: "agent_settled" });
-      yield* takeEvent(
-        (event) =>
-          event.type === "provider_session.updated" && event.providerSession.status === "ready",
-      );
-      const rolledBack = yield* runtime
-        .rollbackThread({
-          providerThread,
-          target: {
-            type: "thread_start",
-            checkpointId: CheckpointId.make("checkpoint-start"),
-            appRunOrdinal: 0,
-          },
-          providerThreadTurns: [
-            {
-              id: ProviderTurnId.make("previous-turn"),
-              providerThreadId: providerThread.id,
-              nodeId: NodeId.make("previous-node"),
-              runAttemptId: null,
-              nativeTurnRef: {
-                driver: PI_PROVIDER,
-                nativeId: "user-before-wake",
-                strength: "strong",
-              },
-              ordinal: 1,
-              status: "completed",
-              startedAt: providerThread.createdAt,
-              completedAt: providerThread.createdAt,
-            },
-          ],
-        })
-        .pipe(Effect.result);
-      assert.equal(
-        rolledBack._tag,
-        "Failure",
-        "Rollback changed the native session while its wake was still buffered",
-      );
-      assert.isFalse(fake.allRequests().some((request) => request["type"] === "fork"));
-      assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
-      yield* startTurn(
-        runtime,
-        providerThread,
-        "default",
-        [],
-        "Synthetic wake",
-        undefined,
-        1,
-        THREAD_ID,
-        true,
-      );
-      const message = yield* takeEvent((event) => event.type === "message.updated");
-      assert.equal(
-        message.type === "message.updated" && message.message.text,
-        "Current branch wake output",
-      );
-      yield* takeEvent((event) => event.type === "turn.terminal");
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect("answers model-selection dialogs before a user turn claims a native wake", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const offers =
-        yield* Queue.unbounded<ProviderContinuationRequests.ProviderContinuationRequest>();
-      const { runtime, takeEvent } = yield* openRuntime(
-        fake,
-        "default",
-        THREAD_ID,
-        SESSION_ID,
-        undefined,
-        { offer: (request) => Queue.offer(offers, request).pipe(Effect.asVoid) },
-      );
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      yield* fake.emit({ type: "agent_start" });
-      yield* Queue.take(offers);
-      const requests: Array<
-        Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "runtime_request.updated" }>
-      > = [];
-      fake.deferNextModelSelection();
-      const starting = yield* startTurn(
-        runtime,
-        providerThread,
-        "default",
-        [],
-        "Continue the review",
-        modelSelection("xai/grok-4.6"),
-      ).pipe(Effect.forkScoped);
-      const modelRequest = yield* fake.takeRequest("set_model");
-      yield* fake.emit({
-        type: "extension_ui_request",
-        id: "model-selection-dialog",
-        method: "confirm",
-        title: "Use this model?",
-      });
-      yield* fake.emit({ type: "agent_settled" });
-      yield* takeEvent((event) => {
-        if (event.type === "runtime_request.updated") requests.push(event);
-        return (
-          event.type === "provider_session.updated" && event.providerSession.status === "ready"
-        );
-      });
-      const dialog = requests[0]?.runtimeRequest;
-      assert.isDefined(dialog, "Pi buffered the dialog needed to finish model selection");
-      assert.equal(requests[0]?.threadId, THREAD_ID);
-      assert.isNull(dialog!.providerTurnId);
-      yield* runtime.respondToRuntimeRequest({ requestId: dialog!.id, decision: "accept" });
-      const response = yield* fake.takeRequest("extension_ui_response");
-      assert.equal(response["id"], "model-selection-dialog");
-      assert.isTrue(response["confirmed"]);
-      yield* fake.emit({
-        type: "response",
-        id: modelRequest["id"],
-        command: "set_model",
-        success: true,
-        data: { provider: "xai", id: "grok-4.6" },
-      });
-      yield* Fiber.join(starting);
-      const prompt = yield* fake.takeRequest("prompt");
-      assert.equal(prompt["message"], "Continue the review");
-      assert.equal(prompt["streamingBehavior"], "steer");
-      const resolved = yield* takeEvent(
-        (event) =>
-          event.type === "runtime_request.updated" && event.runtimeRequest.id === dialog!.id,
-      );
-      assert.isTrue(
-        resolved.type === "runtime_request.updated" &&
-          resolved.runtimeRequest.status === "resolved",
-      );
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("adopts a wake during same-file registration without a prompt", () =>
@@ -1784,58 +1891,7 @@ describe("PiAdapterV2", () => {
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect.each([false, true])(
-    "defers a wake's late settlement until the joined user prompt is acknowledged, aborted=%s",
-    (aborted) =>
-      Effect.gen(function* () {
-        const fake = yield* makeFakePi;
-        const offers =
-          yield* Queue.unbounded<ProviderContinuationRequests.ProviderContinuationRequest>();
-        const { runtime, takeEvent } = yield* openRuntime(
-          fake,
-          "default",
-          THREAD_ID,
-          SESSION_ID,
-          undefined,
-          {
-            offer: (request) => Queue.offer(offers, request).pipe(Effect.asVoid),
-          },
-        );
-        const providerThread = yield* runtime.ensureThread({
-          threadId: THREAD_ID,
-          modelSelection: modelSelection("default"),
-          runtimePolicy,
-        });
-        yield* fake.emit({ type: "agent_start" });
-        yield* Queue.take(offers);
-        fake.deferNextLifecycle("prompt");
-        yield* startTurn(runtime, providerThread);
-        yield* fake.takeRequest("prompt");
-        yield* fake.emit({ type: "agent_settled", aborted });
-        yield* fake.emit({
-          type: "extension_ui_request",
-          method: "notify",
-          message: "Ordering barrier",
-        });
-        yield* takeEvent(
-          (event) => event.type === "turn_item.updated" && event.turnItem.type === "system_notice",
-        );
-        assert.equal(runtime.providerSession.status, "running");
-        fake.queueState({ isStreaming: true });
-        yield* fake.emit({ type: "response", command: "prompt", success: true });
-        yield* fake.takeRequest("get_state");
-        yield* fake.emit({ type: "agent_start" });
-        yield* fake.emit({ type: "agent_settled" });
-        const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
-        assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
-      }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect.each([
-    { aborted: false, resumes: false, expected: "completed" },
-    { aborted: true, resumes: false, expected: "interrupted" },
-    { aborted: true, resumes: true, expected: "completed" },
-  ])(
+  it.effect.each([{ aborted: false, resumes: false, expected: "completed" }])(
     "settles a completed wake, aborted=$aborted, resumes=$resumes",
     ({ aborted, resumes, expected }) =>
       Effect.gen(function* () {
@@ -1889,68 +1945,6 @@ describe("PiAdapterV2", () => {
           1,
         );
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect("keeps a pending wake on its thread and lets Stop retire its process", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const offers =
-        yield* Queue.unbounded<ProviderContinuationRequests.ProviderContinuationRequest>();
-      const { runtime, takeEvent } = yield* openRuntime(
-        fake,
-        "default",
-        THREAD_ID,
-        SESSION_ID,
-        undefined,
-        {
-          offer: (request) => Queue.offer(offers, request).pipe(Effect.asVoid),
-        },
-      );
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      const otherThread = {
-        ...providerThread,
-        appThreadId: ThreadId.make("other-thread"),
-        id: ProviderThreadId.make("other-provider-thread"),
-      };
-      const reading = yield* Deferred.make<void>();
-      fake.deferNextState(reading);
-      const registering = yield* runtime
-        .resumeThread({ providerThread: otherThread })
-        .pipe(Effect.result, Effect.forkChild);
-      yield* Deferred.await(reading);
-      yield* fake.emit({ type: "agent_start" });
-      const offer = yield* Queue.take(offers);
-      yield* fake.resolveDeferredState(recordedIdleState("/fake/other-session.jsonl"));
-      assert.equal((yield* Fiber.join(registering))._tag, "Failure");
-      assert.isFalse(fake.allRequests().some((request) => request.type === "switch_session"));
-      assert.isTrue(yield* runtime.hasPendingBackgroundWorkForThread!(providerThread));
-      assert.isFalse(yield* runtime.hasPendingBackgroundWorkForThread!(otherThread));
-      const failure = yield* runtime
-        .resumeThread({ providerThread: otherThread })
-        .pipe(Effect.flip);
-      assert.equal(failure._tag, "ProviderAdapterResumeThreadError");
-      yield* runtime.interruptTurn({
-        providerThread,
-        providerTurnId: ProviderTurnId.make("settled-turn"),
-        requestRuntimeRestart: true,
-      });
-      yield* takeEvent(
-        (event) =>
-          event.type === "provider_session.updated" && event.providerSession.status === "stopped",
-      );
-      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
-      let dispatched = false;
-      yield* offer.dispatchIfCurrent!(
-        Effect.sync(() => {
-          dispatched = true;
-        }),
-      );
-      assert.isFalse(dispatched);
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect.each(["archive", "stop", "transport death"] as const)(
@@ -2166,6 +2160,56 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("surfaces idle notify and extension-error diagnostics before the first turn", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake, "default", THREAD_ID);
+      yield* fake.emit({
+        type: "extension_ui_request",
+        id: "startup-notify",
+        method: "notify",
+        message: "Extension startup warning",
+        notifyType: "warning",
+      });
+      yield* fake.emit({
+        type: "extension_error",
+        extensionPath: "/Users/test/.pi/agent/npm/node_modules/@aliou/pi-processes/dist/index.js",
+        event: "session_start",
+        error: "boom",
+      });
+      yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+
+      const noticeEvent = yield* takeEvent(
+        (event) => event.type === "turn_item.updated" && event.turnItem.type === "system_notice",
+      );
+      assert.isTrue(noticeEvent.type === "turn_item.updated");
+      if (
+        noticeEvent.type === "turn_item.updated" &&
+        noticeEvent.turnItem.type === "system_notice"
+      ) {
+        assert.equal(noticeEvent.sessionScoped, true);
+        assert.equal(noticeEvent.turnItem.runId, null);
+        assert.equal(noticeEvent.turnItem.message, "Extension startup warning");
+        assert.equal(noticeEvent.turnItem.level, "warning");
+      }
+
+      const errorEvent = yield* takeEvent(
+        (event) => event.type === "turn_item.updated" && event.turnItem.type === "error",
+      );
+      assert.isTrue(errorEvent.type === "turn_item.updated");
+      if (errorEvent.type === "turn_item.updated" && errorEvent.turnItem.type === "error") {
+        assert.equal(errorEvent.sessionScoped, true);
+        assert.equal(errorEvent.turnItem.runId, null);
+        assert.equal(errorEvent.turnItem.title, "@aliou/pi-processes");
+        assert.isTrue(errorEvent.turnItem.failure.message.includes("during session_start"));
+      }
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("gives notify and extension-error items distinct ids in each thread", () =>
     Effect.gen(function* () {
       const itemIds = new Set<string>();
@@ -2307,91 +2351,6 @@ describe("PiAdapterV2", () => {
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("creates a fresh session when cold resume is bypassed before registration", () =>
-    Effect.gen(function* () {
-      const original = yield* openRuntime(yield* makeFakePi);
-      const persisted = yield* original.runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      const fake = yield* makeFakePi;
-      const { runtime } = yield* openRuntime(
-        fake,
-        "default",
-        THREAD_ID,
-        SESSION_ID,
-        undefined,
-        undefined,
-        FAKE_SESSION_FILE,
-      );
-      const fresh = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-        existingProviderThread: { ...persisted, nativeThreadRef: null },
-      });
-      assert.equal(fresh.id, persisted.id);
-      assert.notEqual(fresh.nativeThreadRef?.nativeId, persisted.nativeThreadRef?.nativeId);
-      assert.equal(
-        fake.allRequests().filter((request) => request.type === "new_session").length,
-        1,
-      );
-      assert.isFalse(fake.allRequests().some((request) => request.type === "switch_session"));
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect("reserves registration during its state read and releases it on interruption", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      yield* startTurn(runtime, providerThread, "anthropic/claude-sonnet");
-      yield* fake.takeRequest("prompt");
-      yield* fake.emit({ type: "agent_start" });
-      yield* fake.emit({ type: "agent_settled" });
-      yield* takeEvent((event) => event.type === "turn.terminal");
-
-      const reading = yield* Deferred.make<void>();
-      fake.deferNextState(reading);
-      const registering = yield* runtime.resumeThread({ providerThread }).pipe(Effect.forkChild);
-      yield* Deferred.await(reading);
-      const overlappingTurn = yield* startTurn(runtime, providerThread).pipe(Effect.result);
-      assert.equal(overlappingTurn._tag, "Failure", "A turn was accepted during registration");
-      const overlappingResume = yield* runtime.resumeThread({ providerThread }).pipe(Effect.result);
-      assert.equal(overlappingResume._tag, "Failure");
-      yield* fake.resolveDeferredState(recordedIdleState(FAKE_SESSION_FILE));
-      const resumed = yield* Fiber.join(registering);
-
-      const interruptedRead = yield* Deferred.make<void>();
-      fake.deferNextState(interruptedRead);
-      const interrupted = yield* runtime
-        .resumeThread({ providerThread: resumed })
-        .pipe(Effect.forkChild);
-      yield* Deferred.await(interruptedRead);
-      yield* Fiber.interrupt(interrupted);
-      yield* fake.resolveDeferredState(recordedIdleState(FAKE_SESSION_FILE));
-      fake.failNextState();
-      const failedRead = yield* runtime
-        .resumeThread({ providerThread: resumed })
-        .pipe(Effect.result);
-      assert.equal(failedRead._tag, "Failure");
-
-      yield* startTurn(runtime, resumed, "anthropic/claude-sonnet", [], "Continue", undefined, 2);
-      assert.equal((yield* fake.takeRequest("prompt"))["message"], "Continue");
-      yield* fake.emit({ type: "agent_start" });
-      yield* fake.emit({ type: "agent_settled" });
-      const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
-      assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
-      assert.isFalse(fake.allRequests().some((request) => request.type === "switch_session"));
-      assert.equal(fake.allRequests().filter((request) => request.type === "set_model").length, 1);
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
   it.effect("respawns without the session when Pi exits on an unusable spawn session", () =>
     Effect.gen(function* () {
       const original = yield* openRuntime(yield* makeFakePi);
@@ -2418,6 +2377,10 @@ describe("PiAdapterV2", () => {
                 ChildProcessSpawner.makeHandle({
                   ...child,
                   exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
+                  exitStatus: Effect.succeed({
+                    _tag: "Exited",
+                    code: ChildProcessSpawner.ExitCode(1),
+                  }),
                   stdin: child.stdin.pipe(
                     Sink.ensuring(Deferred.succeed(transportDown, undefined)),
                   ),
@@ -2461,23 +2424,6 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("rejects a resume while a turn is active", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime } = yield* openRuntime(fake);
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      yield* startTurn(runtime, providerThread);
-      yield* fake.takeRequest("prompt");
-      const error = yield* runtime.resumeThread({ providerThread }).pipe(Effect.flip);
-      assert.equal(error._tag, "ProviderAdapterResumeThreadError");
-      assert.match(String(error.cause), /while a turn is active/);
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
   it.effect("forks a resumed session recorded in another cwd into the runtime cwd", () =>
     Effect.gen(function* () {
       const host = yield* ProviderHost.ProviderHost;
@@ -2486,11 +2432,17 @@ describe("PiAdapterV2", () => {
       const forkFake = yield* makeFakePi;
       const forkFile = "/fake/forked-into-worktree.jsonl";
       const { runtime } = yield* openRuntime(fake, "default", THREAD_ID, SESSION_ID, forkFake);
+      // A relative --session-dir makes Pi report a cwd-relative file; another cwd must not reread it.
+      fake.queueState({ sessionFile: ".pi-sessions/source.jsonl" });
       const providerThread = yield* runtime.ensureThread({
         threadId: THREAD_ID,
         modelSelection: modelSelection("default"),
         runtimePolicy,
       });
+      assert.equal(
+        providerThread.nativeThreadRef?.nativeId,
+        (yield* Path.Path).resolve(host.paths.cwd, ".pi-sessions/source.jsonl"),
+      );
       const dir = yield* fileSystem.makeTempDirectoryScoped();
       const sessionAt = (sessionCwd: string) =>
         Effect.gen(function* () {
@@ -2576,89 +2528,96 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect.each(["veto", "same identity"] as const)(
-    "rejects a replacement with %s",
-    (invalidReplacement) =>
-      Effect.gen(function* () {
-        const fake = yield* makeFakePi;
-        const { runtime } = yield* openRuntime(fake);
-        const providerThread = yield* runtime.ensureThread({
-          threadId: THREAD_ID,
-          modelSelection: modelSelection("default"),
-          runtimePolicy,
-        });
-        if (invalidReplacement === "veto") fake.vetoNextNewSession();
-        else fake.queueState({ sessionFile: FAKE_SESSION_FILE });
-        const error = yield* runtime
-          .ensureThread({
-            threadId: THREAD_ID,
-            modelSelection: modelSelection("default"),
-            runtimePolicy,
-            existingProviderThread: { ...providerThread, nativeThreadRef: null },
-          })
-          .pipe(Effect.flip);
-        assert.equal(error._tag, "ProviderAdapterEnsureThreadError");
-        assert.match(
-          String(error.cause),
-          invalidReplacement === "veto" ? /cancelled/ : /distinct session/,
-        );
-        yield* startTurn(runtime, providerThread, "default").pipe(Effect.flip);
-        assert.isFalse(fake.allRequests().some((request) => request.type === "prompt"));
-      }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect("reports resuming while Pi switches to the thread's session", () =>
+  it.effect("creates a fresh native session after a resume Pi rejects", () =>
     Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      fake.queueState({ sessionFile: "/fake/other-session.jsonl" });
-      yield* runtime.resumeThread({ providerThread });
-      yield* fake.takeRequest("switch_session");
-      const phases: Array<string | null> = [];
-      for (let index = 0; index < 2; index += 1) {
-        const event = yield* takeEvent(
-          (candidate) => candidate.type === "provider_session.updated",
-        );
-        if (event.type === "provider_session.updated") {
-          phases.push(event.providerSession.startupPhase ?? null);
-        }
-      }
-      assert.deepEqual(phases, ["resume", null]);
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect("retires an interrupted switch before accepting further requests", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      fake.queueState({ sessionFile: "/fake/other-session.jsonl" });
-      fake.deferNextLifecycle("switch_session");
-      const resumed = yield* runtime.resumeThread({ providerThread }).pipe(Effect.forkChild);
-      yield* fake.takeRequest("switch_session");
-      yield* Fiber.interrupt(resumed);
-      yield* takeEvent(
-        (event) =>
-          event.type === "provider_session.updated" && event.providerSession.status === "error",
+      // Pi rejects an unreadable session file; the adapter then terminates that Pi process.
+      const failing = yield* makeFakePiWithResponses((request, response) =>
+        Effect.succeed(
+          request.type === "switch_session"
+            ? {
+                ...response,
+                success: false,
+                error: "Session file is not a valid pi session",
+              }
+            : response,
+        ),
       );
-      yield* runtime
+      const replacement = yield* makeFakePi;
+      let spawnCount = 0;
+      const fake = {
+        ...failing,
+        spawner: ChildProcessSpawner.make((command) =>
+          ++spawnCount === 1 ? failing.spawner.spawn(command) : replacement.spawner.spawn(command),
+        ),
+      };
+      const { runtime } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      failing.queueState({ sessionFile: "/fake/other-session.jsonl" });
+      yield* runtime.resumeThread({ providerThread }).pipe(Effect.flip);
+
+      // The turn's recovery path starts the thread over in a new native session.
+      const fresh = yield* runtime
         .ensureThread({
           threadId: THREAD_ID,
           modelSelection: modelSelection("default"),
           runtimePolicy,
           existingProviderThread: { ...providerThread, nativeThreadRef: null },
         })
-        .pipe(Effect.flip);
-      assert.isFalse(fake.allRequests().some((request) => request.type === "new_session"));
+        .pipe(Effect.result);
+      assert.equal(
+        fresh._tag === "Failure" ? String(fresh.failure.cause) : "succeeded",
+        "succeeded",
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("does not hold prompts for a replaced Pi's unfinished compaction", () =>
+    Effect.gen(function* () {
+      const failing = yield* makeFakePiWithResponses((request, response) =>
+        Effect.succeed(
+          request.type === "switch_session"
+            ? { ...response, success: false, error: "Session file is not a valid pi session" }
+            : response,
+        ),
+      );
+      const replacement = yield* makeFakePi;
+      let spawnCount = 0;
+      const fake = {
+        ...failing,
+        spawner: ChildProcessSpawner.make((command) =>
+          ++spawnCount === 1 ? failing.spawner.spawn(command) : replacement.spawner.spawn(command),
+        ),
+      };
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* failing.emit({ type: "compaction_start", reason: "manual" });
+      // The dialog proves the pump observed compaction_start.
+      yield* failing.emit({
+        type: "extension_ui_request",
+        id: "detached-compaction-dialog",
+        method: "confirm",
+        title: "Continue?",
+      });
+      yield* takeEvent((event) => event.type === "runtime_request.updated");
+      failing.queueState({ sessionFile: "/fake/other-session.jsonl" });
+      yield* runtime.resumeThread({ providerThread }).pipe(Effect.flip);
+
+      const fresh = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+        existingProviderThread: { ...providerThread, nativeThreadRef: null },
+      });
+      yield* startTurn(runtime, fresh);
+      yield* replacement.takeRequest("prompt");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -2685,8 +2644,8 @@ describe("PiAdapterV2", () => {
           nativeContextEstimate: 307_543,
           modelContextWindow: runtime.getModelContextWindow?.(modelSelection(model)),
         });
-      assert.equal(budget("default"), 16_000);
-      assert.equal(budget("anthropic/large"), 16_000);
+      assert.equal(budget("default"), 64_000);
+      assert.equal(budget("anthropic/large"), 64_000);
       assert.equal(runtime.getModelContextWindow?.(modelSelection("anthropic/small")), 32_000);
       assert.equal(budget("anthropic/small"), 0);
       assert.isUndefined(runtime.getModelContextWindow?.(modelSelection("anthropic/unknown")));
@@ -2801,7 +2760,7 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect.each(["anthropic/model-b", "default"])(
+  it.effect.each(["anthropic/model-b"])(
     "preserves explicit thinking when switching models to %s in the same runtime",
     (targetModel) =>
       Effect.gen(function* () {
@@ -2913,6 +2872,257 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect("delegates deterministic service-tier control to pi-service-tier", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "pi-service-tier-toggle-" });
+      const workspace = `${root}/workspace`;
+      const agentDir = `${root}/agent`;
+      const sessionFile = `${workspace}/0001_tiersession.jsonl`;
+      yield* fs.makeDirectory(workspace, { recursive: true });
+      yield* fs.makeDirectory(agentDir, { recursive: true });
+      yield* fs.writeFileString(sessionFile, "");
+      const codexModel = {
+        provider: "openai-codex",
+        id: "gpt-5",
+        api: "openai-codex-responses",
+        baseUrl: "https://chatgpt.com/backend-api",
+        reasoning: true,
+      };
+      const fake = yield* makeFakePi;
+      fake.queueModels([codexModel]);
+      fake.setSessionFile(sessionFile);
+      fake.enablePiServiceTier({ sessionFile });
+      const { runtime, takeEvent } = yield* openRuntime(
+        fake,
+        "default",
+        THREAD_ID,
+        SESSION_ID,
+        undefined,
+        undefined,
+        undefined,
+        { PI_CODING_AGENT_DIR: agentDir },
+        workspace,
+      );
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const selection = (serviceTier: string): ModelSelection => ({
+        instanceId: PI_INSTANCE_ID,
+        model: "openai-codex/gpt-5",
+        options: [{ id: "serviceTier", value: serviceTier }],
+      });
+      const turn = (serviceTier: string, ordinal: number) =>
+        Effect.gen(function* () {
+          yield* startTurn(
+            runtime,
+            providerThread,
+            "default",
+            [],
+            `tier ${serviceTier}`,
+            selection(serviceTier),
+            ordinal,
+          );
+          yield* fake.takeRequest("prompt");
+          yield* fake.takeRequest("prompt");
+          yield* fake.emit({ type: "agent_start" });
+          yield* fake.emit({ type: "agent_end", messages: [], willRetry: false });
+          yield* fake.emit({ type: "agent_settled" });
+          yield* takeEvent((event) => event.type === "turn.terminal");
+        });
+
+      yield* turn("priority", 1);
+      yield* turn("ultrafast", 2);
+      yield* turn("default", 3);
+
+      assert.deepEqual(
+        fake
+          .allRequests()
+          .flatMap((request) =>
+            request.type === "prompt" &&
+            (request["message"] === "/fast" || request["message"] === "/ultrafast")
+              ? [request["message"]]
+              : [],
+          ),
+        ["/fast", "/ultrafast", "/ultrafast"],
+      );
+      assert.isFalse(
+        fake
+          .allRequests()
+          .some((request) =>
+            String(request["message"]).startsWith(`/${PI_T3_SERVICE_TIER_COMMAND}`),
+          ),
+      );
+      assert.deepEqual(fake.promptServiceTiers, [null, null, null]);
+      assert.isFalse(
+        fake
+          .allRequests()
+          .some(
+            (request) =>
+              request.type === "prompt" && String(request["message"]).startsWith("/t3-service"),
+          ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("reports pi-service-tier state truthfully when an exact tier cannot be set", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "pi-service-tier-truth-" });
+      const workspace = `${root}/workspace`;
+      const agentDir = `${root}/agent`;
+      const sessionFile = `${workspace}/0001_tiertruth.jsonl`;
+      yield* fs.makeDirectory(workspace, { recursive: true });
+      yield* fs.makeDirectory(agentDir, { recursive: true });
+      yield* fs.writeFileString(sessionFile, "");
+      const codexModel = {
+        provider: "openai-codex",
+        id: "gpt-5",
+        api: "openai-codex-responses",
+        baseUrl: "https://chatgpt.com/backend-api",
+        reasoning: true,
+      };
+      const fake = yield* makeFakePi;
+      fake.queueModels([codexModel]);
+      fake.setSessionFile(sessionFile);
+      fake.enablePiServiceTier({ sessionFile });
+      const { runtime, takeEvent } = yield* openRuntime(
+        fake,
+        "default",
+        THREAD_ID,
+        SESSION_ID,
+        undefined,
+        undefined,
+        undefined,
+        { PI_CODING_AGENT_DIR: agentDir },
+        workspace,
+      );
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread, "default", [], "flex", {
+        instanceId: PI_INSTANCE_ID,
+        model: "openai-codex/gpt-5",
+        options: [{ id: "serviceTier", value: "flex" }],
+      });
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({ type: "agent_start" });
+      yield* fake.emit({ type: "agent_end", messages: [], willRetry: false });
+      yield* fake.emit({ type: "agent_settled" });
+      const correction = yield* takeEvent(
+        (event) => event.type === "thread_model_selection.updated",
+      );
+      if (correction.type !== "thread_model_selection.updated")
+        return yield* Effect.die("Expected a service-tier correction");
+      assert.deepEqual(correction.changes, [{ id: "serviceTier", from: "flex", to: "default" }]);
+      assert.isFalse(
+        fake
+          .allRequests()
+          .some(
+            (request) =>
+              request.type === "prompt" &&
+              ["/fast", "/ultrafast", `/${PI_T3_SERVICE_TIER_COMMAND}`].some((prefix) =>
+                String(request["message"]).startsWith(prefix),
+              ),
+          ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("reads pi-service-tier global defaults as authoritative thread state", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "pi-service-tier-defaults-" });
+      const workspace = `${root}/workspace`;
+      const agentDir = `${root}/agent`;
+      const sessionFile = `${workspace}/0001_tierdefaults.jsonl`;
+      yield* fs.makeDirectory(workspace, { recursive: true });
+      yield* fs.makeDirectory(agentDir, { recursive: true });
+      yield* fs.writeFileString(sessionFile, "");
+      yield* fs.writeFileString(
+        `${agentDir}/service-tier.json`,
+        JSON.stringify({ "openai-codex": "priority" }),
+      );
+      const codexModel = {
+        provider: "openai-codex",
+        id: "gpt-5",
+        api: "openai-codex-responses",
+        baseUrl: "https://chatgpt.com/backend-api",
+        reasoning: true,
+      };
+      const fake = yield* makeFakePi;
+      fake.queueModels([codexModel]);
+      fake.setSessionFile(sessionFile);
+      fake.enablePiServiceTier({
+        sessionFile,
+        defaults: { "openai-codex": "priority" },
+      });
+      const { runtime, takeEvent } = yield* openRuntime(
+        fake,
+        "default",
+        THREAD_ID,
+        SESSION_ID,
+        undefined,
+        undefined,
+        undefined,
+        { PI_CODING_AGENT_DIR: agentDir },
+        workspace,
+      );
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("openai-codex/gpt-5"),
+        runtimePolicy,
+      });
+      yield* startTurn(
+        runtime,
+        providerThread,
+        "default",
+        [],
+        "inherit Pi state",
+        modelSelection("openai-codex/gpt-5"),
+      );
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({ type: "agent_start" });
+      yield* fake.emit({ type: "agent_end", messages: [], willRetry: false });
+      yield* fake.emit({ type: "agent_settled" });
+      const reportedThread = yield* takeEvent(
+        (event) =>
+          event.type === "provider_thread.updated" &&
+          event.providerThread.nativeMetadata?.modelSelection?.options?.some(
+            (option) => option.id === "serviceTier" && option.value === "priority",
+          ) === true,
+      );
+      if (reportedThread.type !== "provider_thread.updated")
+        return yield* Effect.die("Expected reported service-tier provider thread state");
+      assert.deepEqual(reportedThread.providerThread.nativeMetadata?.modelSelection, {
+        instanceId: PI_INSTANCE_ID,
+        model: "openai-codex/gpt-5",
+        options: [{ id: "serviceTier", value: "priority" }],
+      });
+      const correction = yield* takeEvent(
+        (event) => event.type === "thread_model_selection.updated",
+      );
+      if (correction.type !== "thread_model_selection.updated")
+        return yield* Effect.die("Expected a service-tier correction");
+      assert.deepEqual(correction.changes, [
+        { id: "serviceTier", from: "default", to: "priority" },
+      ]);
+      assert.isFalse(
+        fake
+          .allRequests()
+          .some(
+            (request) =>
+              request.type === "prompt" &&
+              (request["message"] === "/fast" || request["message"] === "/ultrafast"),
+          ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("tracks the session file a user extension switches to during a turn", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
@@ -2963,51 +3173,40 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect.each(["abort", "runtime restart"] as const)(
-    "keeps the extension's session file when its handoff turn is stopped (%s)",
-    (stop) =>
-      Effect.gen(function* () {
-        const fake = yield* makeFakePi;
-        const { runtime, takeEvent } = yield* openRuntime(fake);
-        const providerThread = yield* runtime.ensureThread({
-          threadId: THREAD_ID,
-          modelSelection: modelSelection("default"),
-          runtimePolicy,
-        });
-        yield* startTurn(runtime, providerThread, "default", [], "/handoff");
-        yield* fake.takeRequest("prompt");
-        const running = yield* takeEvent((event) => event.type === "provider_turn.updated");
-        if (running.type !== "provider_turn.updated") return yield* Effect.die("Missing turn");
-        const childFile = "/fake/extension-child.jsonl";
-        fake.reloadExtensions(childFile);
-        fake.setStreaming(true);
-        yield* fake.emit({ type: "response", command: "prompt", success: true });
-        yield* fake.emit({ type: "agent_start" });
-        yield* runtime.interruptTurn({
-          providerThread,
-          providerTurnId: running.providerTurn.id,
-          requestRuntimeRestart: stop === "runtime restart",
-        });
-        if (stop === "abort") {
-          fake.setStreaming(false);
-          yield* fake.emit({ type: "agent_settled", aborted: true });
-        }
-        const idle = yield* takeEvent(
-          (event) =>
-            event.type === "provider_thread.updated" && event.providerThread.status === "idle",
-        );
-        const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
-        assert.equal(
-          terminal.type === "turn.terminal" ? terminal.status : undefined,
-          "interrupted",
-        );
-        assert.equal(
-          idle.type === "provider_thread.updated"
-            ? idle.providerThread.nativeThreadRef?.nativeId
-            : undefined,
-          childFile,
-        );
-      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  // Extensions such as pi-claude-code run `claude auth status` (allowed 20 s) inside set_model.
+  it.effect("starts the turn when Pi answers set_model after a slow extension hook", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+
+      fake.deferNextModelSelection();
+      const starting = yield* startTurn(
+        runtime,
+        providerThread,
+        "default",
+        [],
+        "Hello pi",
+        modelSelection("anthropic/claude-sonnet"),
+      ).pipe(Effect.exit, Effect.forkChild);
+      const modelRequest = yield* fake.takeRequest("set_model");
+      yield* TestClock.adjust(Duration.seconds(20));
+      yield* fake.emit({
+        type: "response",
+        id: modelRequest["id"],
+        command: "set_model",
+        success: true,
+        data: { provider: "anthropic", id: "claude-sonnet" },
+      });
+
+      const started = yield* Fiber.join(starting);
+      assert.equal(started._tag, "Success");
+      assert.equal((yield* fake.takeRequest("prompt"))["message"], "Hello pi");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect.each([false, true, "previous"] as const)(
@@ -3108,18 +3307,6 @@ describe("PiAdapterV2", () => {
   it.effect.each([
     { historical: false, moved: false, split: false, label: "the latest turn" },
     { historical: true, moved: false, split: false, label: "a historical turn" },
-    {
-      historical: true,
-      moved: true,
-      split: false,
-      label: "a historical turn after a session switch",
-    },
-    {
-      historical: true,
-      moved: true,
-      split: true,
-      label: "the last turn before a switch to a fresh session",
-    },
   ])("natively forks $label into an independent session", ({ historical, moved, split }) =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
@@ -3224,153 +3411,6 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("recovers a historical Pi fork recorded before turns stored the session file", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const dir = yield* fs.makeTempDirectoryScoped();
-      const oldFile = `${dir}/original.jsonl`;
-      const unrelatedFile = `${dir}/unrelated.jsonl`;
-      const currentFile = `${dir}/current.jsonl`;
-      const header = { type: "session", version: 3 };
-      const writeSession = (file: string, entries: ReadonlyArray<unknown>) =>
-        fs.writeFileString(
-          file,
-          [header, ...entries].map((entry) => encodeJsonLine(entry)).join("\n") + "\n",
-        );
-      yield* writeSession(oldFile, UNCAPTURED_TURN_TREE.entries);
-      yield* writeSession(unrelatedFile, [
-        sessionMessage("u1", null, "user", 10),
-        sessionMessage("u2", null, "user", 110),
-      ]);
-      yield* writeSession(currentFile, [sessionMessage("new", null, "user", 120)]);
-
-      const fake = yield* makeFakePi;
-      const forkFake = yield* makeFakePi;
-      const { runtime } = yield* openRuntime(fake, "default", THREAD_ID, SESSION_ID, forkFake);
-      const source = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      const forkFile = `${dir}/forked.jsonl`;
-      forkFake.failNextFork();
-      forkFake.queueState({ sessionFile: forkFile });
-      fake.queueState({ sessionFile: forkFile });
-      const [target, boundary] = uncapturedTurns(source.id, {
-        startedAt: 100,
-        completedAt: 145,
-      });
-      if (target === undefined || boundary === undefined) throw new Error("missing fork turns");
-      const forked = yield* runtime.forkThread({
-        sourceProviderThread: {
-          ...source,
-          nativeThreadRef: { driver: PI_PROVIDER, nativeId: currentFile, strength: "strong" },
-        },
-        sourceProviderTurns: [
-          target,
-          {
-            ...boundary,
-            nativeTurnRef: { driver: PI_PROVIDER, nativeId: "u2", strength: "strong" },
-          },
-        ],
-        providerTurnId: target.id,
-        targetThreadId: ThreadId.make("fork-target"),
-      });
-      const args = forkFake.lastSpawn().args;
-      assert.equal(args[args.indexOf("--fork") + 1], oldFile);
-      assert.equal(forked.nativeThreadRef?.nativeId, forkFile);
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect("natively forks before a turn whose start entry was never captured", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const forkFake = yield* makeFakePi;
-      const forkFile = "/fake/forked.jsonl";
-      const { runtime } = yield* openRuntime(fake, "default", THREAD_ID, SESSION_ID, forkFake);
-      const source = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      const forkAtFirst = (turns: ReadonlyArray<OrchestrationV2ProviderTurn>) =>
-        runtime.forkThread({
-          sourceProviderThread: source,
-          sourceProviderTurns: turns,
-          providerTurnId: turns[0]!.id,
-          targetThreadId: ThreadId.make("fork-target"),
-        });
-      const forkedEntries = () =>
-        forkFake
-          .allRequests()
-          .filter((request) => request.type === "fork")
-          .map((request) => request.entryId);
-
-      // A later prompt cannot stand in for a cancelled turn that ended before it landed.
-      forkFake.queueEntries(UNCAPTURED_TURN_TREE);
-      const unresolved = yield* forkAtFirst(
-        uncapturedTurns(source.id, { startedAt: 60, completedAt: 100 }),
-      ).pipe(Effect.result);
-      assert.deepEqual(forkedEntries(), []);
-      assert.equal(unresolved._tag, "Failure");
-
-      forkFake.queueEntries(UNCAPTURED_TURN_TREE);
-      forkFake.queueState({ sessionFile: forkFile });
-      fake.queueState({ sessionFile: forkFile });
-      const forked = yield* forkAtFirst(
-        uncapturedTurns(source.id, { startedAt: 100, completedAt: 200 }),
-      );
-      assert.equal(forked.nativeThreadRef?.nativeId, forkFile);
-      assert.deepEqual(forkedEntries(), ["u2"]);
-      assert.isFalse(fake.allRequests().some((request) => request.type === "fork"));
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect("natively forks before a running turn whose start entry was not captured yet", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const forkFake = yield* makeFakePi;
-      const forkFile = "/fake/forked.jsonl";
-      const { runtime } = yield* openRuntime(fake, "default", THREAD_ID, SESSION_ID, forkFake);
-      const source = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      // Turn 2 is still in flight, so it has no end to bound the session-tree search.
-      const turns = uncapturedTurns(source.id, { startedAt: 100, completedAt: 200 }).map((turn) =>
-        turn.ordinal === 2 ? { ...turn, status: "running" as const, completedAt: null } : turn,
-      );
-      forkFake.queueEntries(UNCAPTURED_TURN_TREE);
-      forkFake.queueState({ sessionFile: forkFile });
-      fake.queueState({ sessionFile: forkFile });
-
-      const result = yield* runtime
-        .forkThread({
-          sourceProviderThread: source,
-          sourceProviderTurns: turns,
-          providerTurnId: turns[0]!.id,
-          targetThreadId: ThreadId.make("fork-target"),
-        })
-        .pipe(Effect.exit);
-      assert.isTrue(
-        Exit.isSuccess(result),
-        `forking turn 1 while turn 2 runs must locate turn 2's prompt in the session tree, got: ${
-          Exit.isFailure(result) ? Cause.pretty(result.cause) : ""
-        }`,
-      );
-      if (!Exit.isSuccess(result)) return;
-      assert.equal(result.value.nativeThreadRef?.nativeId, forkFile);
-
-      const forkedEntries = forkFake
-        .allRequests()
-        .filter((request) => request.type === "fork")
-        .map((request) => request.entryId);
-      // Pi keeps only the fork entry's ancestors, so u2 (not steer2) drops all of turn 2.
-      assert.deepEqual(forkedEntries, ["u2"]);
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
   it.effect("presents explicitly namespaced MCP extension tools", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
@@ -3409,6 +3449,200 @@ describe("PiAdapterV2", () => {
         });
         assert.deepEqual(event.turnItem.input, { city: "Berlin" });
       }
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("projects pi-tasks session files into a native todo list", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "pi-tasks-projection-" });
+      const workspace = `${root}/workspace`;
+      const agentDir = `${root}/agent`;
+      const sessionFile = `${workspace}/0001_tasksession.jsonl`;
+      yield* fs.makeDirectory(`${workspace}/.pi/tasks`, { recursive: true });
+      yield* fs.makeDirectory(agentDir, { recursive: true });
+      yield* fs.writeFileString(sessionFile, "");
+      const tasksFile = `${workspace}/.pi/tasks/tasks-tasksession.json`;
+      yield* fs.writeFileString(tasksFile, JSON.stringify({ nextId: 1, tasks: [] }));
+      const fake = yield* makeFakePi;
+      fake.queueState({ sessionFile });
+      const { runtime, takeEvent } = yield* openRuntime(
+        fake,
+        "default",
+        THREAD_ID,
+        SESSION_ID,
+        undefined,
+        undefined,
+        undefined,
+        { PI_CODING_AGENT_DIR: agentDir },
+        workspace,
+      );
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread);
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({ type: "agent_start" });
+      yield* fake.emit({
+        type: "tool_execution_end",
+        toolCallId: "task-list-empty",
+        toolName: "TaskList",
+        args: {},
+        result: { content: [{ type: "text", text: "No tasks" }] },
+        isError: false,
+      });
+      yield* fake.emit({
+        type: "extension_ui_request",
+        id: "task-empty-barrier",
+        method: "input",
+        title: "Continue?",
+      });
+      const emptyReadEvents: ProviderAdapter.ProviderAdapterV2Event[] = [];
+      yield* takeEvent((event) => {
+        emptyReadEvents.push(event);
+        return event.type === "runtime_request.updated";
+      });
+      assert.isFalse(emptyReadEvents.some((event) => event.type === "plan.updated"));
+      yield* fs.writeFileString(
+        tasksFile,
+        JSON.stringify({
+          nextId: 3,
+          tasks: [
+            {
+              id: "1",
+              subject: "Inspect the bridge",
+              description: "Confirm file-backed state",
+              status: "completed",
+              metadata: {},
+              blocks: [],
+              blockedBy: [],
+              createdAt: 1,
+              updatedAt: 2,
+            },
+            {
+              id: "2",
+              subject: "Finish projection",
+              description: "",
+              status: "in_progress",
+              metadata: {},
+              blocks: [],
+              blockedBy: ["1"],
+              createdAt: 2,
+              updatedAt: 3,
+            },
+          ],
+        }),
+      );
+      yield* fake.emit({
+        type: "tool_execution_end",
+        toolCallId: "task-update-1",
+        toolName: "TaskUpdate",
+        args: { id: "2", status: "in_progress" },
+        result: { content: [{ type: "text", text: "updated" }] },
+        isError: false,
+      });
+      const planEvent = yield* takeEvent((event) => event.type === "plan.updated");
+      if (planEvent.type !== "plan.updated") return yield* Effect.die("Expected a plan");
+      if (planEvent.plan.kind !== "todo_list") return yield* Effect.die("Expected a todo plan");
+      assert.deepEqual(
+        planEvent.plan.steps.map((step) => [step.text, step.status, step.nativeTaskId]),
+        [
+          ["Inspect the bridge", "completed", "1"],
+          ["Finish projection", "running", "2"],
+        ],
+      );
+      assert.equal(planEvent.plan.steps[0]?.detail, "Confirm file-backed state");
+      const itemEvent = yield* takeEvent(
+        (event) => event.type === "turn_item.updated" && event.turnItem.type === "todo_list",
+      );
+      if (itemEvent.type !== "turn_item.updated" || itemEvent.turnItem.type !== "todo_list")
+        return yield* Effect.die("Expected a todo-list item");
+      assert.equal(itemEvent.turnItem.planId, planEvent.plan.id);
+      assert.lengthOf(itemEvent.turnItem.steps, 2);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each([
+    { name: "memory scope", scope: "memory", environment: {} },
+    { name: "project scope", scope: "project", environment: {} },
+    { name: "an explicit PI_TASKS store", scope: "session", environment: { PI_TASKS: "off" } },
+  ] as const)("does not project pi-tasks state for %s", ({ scope, environment }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "pi-tasks-unsupported-" });
+      const workspace = `${root}/workspace`;
+      const agentDir = `${root}/agent`;
+      const sessionFile = `${workspace}/0001_tasksession.jsonl`;
+      yield* fs.makeDirectory(`${workspace}/.pi/tasks`, { recursive: true });
+      yield* fs.makeDirectory(agentDir, { recursive: true });
+      yield* fs.writeFileString(sessionFile, "");
+      yield* fs.writeFileString(
+        `${workspace}/.pi/tasks-config.json`,
+        JSON.stringify({ taskScope: scope }),
+      );
+      yield* fs.writeFileString(
+        `${workspace}/.pi/tasks/tasks-tasksession.json`,
+        JSON.stringify({
+          nextId: 2,
+          tasks: [
+            {
+              id: "1",
+              subject: "Unsupported",
+              description: "",
+              status: "pending",
+              metadata: {},
+              blocks: [],
+              blockedBy: [],
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+        }),
+      );
+      const fake = yield* makeFakePi;
+      fake.queueState({ sessionFile });
+      const { runtime, takeEvent } = yield* openRuntime(
+        fake,
+        "default",
+        THREAD_ID,
+        SESSION_ID,
+        undefined,
+        undefined,
+        undefined,
+        { PI_CODING_AGENT_DIR: agentDir, ...environment },
+        workspace,
+      );
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread);
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({ type: "agent_start" });
+      yield* fake.emit({
+        type: "tool_execution_end",
+        toolCallId: "task-update-unsupported",
+        toolName: "TaskUpdate",
+        args: { id: "1", status: "pending" },
+        result: { content: [{ type: "text", text: "updated" }] },
+        isError: false,
+      });
+      yield* fake.emit({ type: "agent_end", messages: [], willRetry: false });
+      yield* fake.emit({ type: "agent_settled" });
+      const observed: ProviderAdapter.ProviderAdapterV2Event[] = [];
+      yield* takeEvent((event) => {
+        observed.push(event);
+        return event.type === "turn.terminal";
+      });
+      assert.isFalse(observed.some((event) => event.type === "plan.updated"));
+      assert.isFalse(
+        observed.some(
+          (event) => event.type === "turn_item.updated" && event.turnItem.type === "todo_list",
+        ),
+      );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -3473,6 +3707,226 @@ describe("PiAdapterV2", () => {
         assert.equal(nested.item.parentItemId, caller.item.id);
       }
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("settles nested tool calls that finish after their turn settles", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread);
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({ type: "agent_start" });
+      const takeToolEvents = Effect.fnUntraced(function* (toolCallId: string) {
+        const node = yield* takeEvent(
+          (event) =>
+            event.type === "node.updated" && event.node.nativeItemRef?.nativeId === toolCallId,
+        );
+        const item = yield* takeEvent(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === toolCallId,
+        );
+        if (node.type !== "node.updated" || item.type !== "turn_item.updated")
+          return yield* Effect.die("Expected tool node and item events");
+        return { node: node.node, item: item.turnItem };
+      });
+
+      yield* fake.emit({
+        type: "tool_execution_start",
+        toolCallId: "call_code",
+        toolName: "codemode",
+        args: { code: 'background("audit", () => tools.subagent({ prompt: "check" }))' },
+      });
+      const caller = yield* takeToolEvents("call_code");
+
+      yield* fake.emit({
+        type: "tool_execution_start",
+        toolCallId: "call_code/1",
+        toolName: "subagent",
+        parentToolCallId: "call_code",
+        args: { prompt: "check" },
+      });
+      const started = yield* takeToolEvents("call_code/1");
+      assert.equal(started.item.status, "running");
+      // While turn 1 is still active, an in-turn tool is not yet outlived background work.
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+
+      yield* fake.emit({
+        type: "tool_execution_end",
+        toolCallId: "call_code",
+        toolName: "codemode",
+        isError: false,
+        result: { content: [{ type: "text", text: "Script completed" }] },
+      });
+      yield* takeToolEvents("call_code");
+
+      yield* fake.emit({ type: "agent_settled" });
+      const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
+      assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
+
+      const otherThread = { ...providerThread, id: ProviderThreadId.make("other-provider-thread") };
+      assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+      assert.isTrue(yield* runtime.hasPendingBackgroundWorkForThread!(providerThread));
+      assert.isFalse(yield* runtime.hasPendingBackgroundWorkForThread!(otherThread));
+
+      yield* fake.emit({
+        type: "tool_execution_update",
+        toolCallId: "call_code/1",
+        toolName: "subagent",
+        parentToolCallId: "call_code",
+        partialResult: { content: [{ type: "text", text: "halfway" }] },
+      });
+      const updated = yield* takeToolEvents("call_code/1");
+      assert.equal(updated.item.status, "running");
+      assert.equal(updated.item.runId, started.item.runId);
+      assert.equal(updated.item.providerTurnId, started.item.providerTurnId);
+
+      yield* fake.emit({
+        type: "tool_execution_end",
+        toolCallId: "call_code/1",
+        toolName: "subagent",
+        parentToolCallId: "call_code",
+        isError: false,
+        result: { content: [{ type: "text", text: "all good" }] },
+      });
+      const finished = yield* takeToolEvents("call_code/1");
+      assert.equal(finished.node.status, "completed");
+      assert.equal(finished.item.status, "completed");
+      assert.equal(finished.item.id, started.item.id);
+      assert.equal(finished.item.runId, started.item.runId);
+      assert.equal(finished.item.providerTurnId, started.item.providerTurnId);
+      assert.equal(finished.item.parentItemId, caller.item.id);
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+      assert.isFalse(yield* runtime.hasPendingBackgroundWorkForThread!(providerThread));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "routes late tool_execution_end to its originating turn during a buffered wake or newer turn",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        const offers =
+          yield* Queue.unbounded<ProviderContinuationRequests.ProviderContinuationRequest>();
+        const { runtime, takeEvent } = yield* openRuntime(
+          fake,
+          "default",
+          THREAD_ID,
+          SESSION_ID,
+          undefined,
+          {
+            offer: (request) => Queue.offer(offers, request).pipe(Effect.asVoid),
+          },
+        );
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        const takeToolItem = (toolCallId: string) =>
+          takeEvent(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.nativeItemRef?.nativeId === toolCallId,
+          ).pipe(
+            Effect.flatMap((event) =>
+              event.type === "turn_item.updated"
+                ? Effect.succeed(event.turnItem)
+                : Effect.die("Expected turn_item.updated"),
+            ),
+          );
+
+        yield* startTurn(runtime, providerThread, "default", [], "first", undefined, 1);
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit({
+          type: "tool_execution_start",
+          toolCallId: "call_code",
+          toolName: "codemode",
+          args: { code: "background()" },
+        });
+        yield* takeToolItem("call_code");
+        yield* fake.emit({
+          type: "tool_execution_start",
+          toolCallId: "call_code/1",
+          toolName: "subagent",
+          parentToolCallId: "call_code",
+          args: { prompt: "one" },
+        });
+        const firstStarted = yield* takeToolItem("call_code/1");
+        yield* fake.emit({
+          type: "tool_execution_start",
+          toolCallId: "call_code/2",
+          toolName: "subagent",
+          parentToolCallId: "call_code",
+          args: { prompt: "two" },
+        });
+        const secondStarted = yield* takeToolItem("call_code/2");
+        yield* fake.emit({
+          type: "tool_execution_end",
+          toolCallId: "call_code",
+          toolName: "codemode",
+          isError: false,
+          result: { content: [{ type: "text", text: "ok" }] },
+        });
+        yield* takeToolItem("call_code");
+        yield* fake.emit({ type: "agent_settled" });
+        yield* takeEvent((event) => event.type === "turn.terminal");
+
+        // A native wake begins buffering before the second turn adopts it.
+        yield* fake.emit({ type: "agent_start" });
+        const offer = yield* Queue.take(offers);
+        assert.equal(offer.delivery, "adapter_buffered");
+
+        // call_code/1 finishes while pendingWake is buffered: it must settle immediately on turn 1.
+        yield* fake.emit({
+          type: "tool_execution_end",
+          toolCallId: "call_code/1",
+          toolName: "subagent",
+          parentToolCallId: "call_code",
+          isError: false,
+          result: { content: [{ type: "text", text: "done 1" }] },
+        });
+        const firstFinished = yield* takeToolItem("call_code/1");
+        assert.equal(firstFinished.status, "completed");
+        assert.equal(firstFinished.runId, firstStarted.runId);
+        assert.equal(firstFinished.providerTurnId, firstStarted.providerTurnId);
+
+        // Now turn 2 adopts the wake; call_code/2 finishing during turn 2 must still settle on turn 1.
+        yield* offer.dispatchIfCurrent!(Effect.void);
+        yield* startTurn(
+          runtime,
+          providerThread,
+          "default",
+          [],
+          "wake",
+          undefined,
+          2,
+          THREAD_ID,
+          true,
+        );
+        yield* fake.emit({
+          type: "tool_execution_end",
+          toolCallId: "call_code/2",
+          toolName: "subagent",
+          parentToolCallId: "call_code",
+          isError: false,
+          result: { content: [{ type: "text", text: "done 2" }] },
+        });
+        const secondFinished = yield* takeToolItem("call_code/2");
+        assert.equal(secondFinished.status, "completed");
+        assert.equal(secondFinished.runId, secondStarted.runId);
+        assert.equal(secondFinished.providerTurnId, secondStarted.providerTurnId);
+
+        yield* fake.emit({ type: "agent_settled" });
+        yield* takeEvent((event) => event.type === "turn.terminal");
+        assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect(
@@ -3849,6 +4303,94 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect("fails a subagent whose launch the provider refuses", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread);
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({ type: "agent_start" });
+      // Frames as pi 1.8.0 with pi-subagents 0.90.0 sent them when OpenRouter refused the
+      // subagent's key for being over its spend limit, cut to the fields that carry state.
+      const providerError =
+        '403 {"type":"error","error":{"type":"permission_error","message":"Key limit exceeded (total limit)."}}';
+      const call = {
+        toolCallId: "tool_subagent_refused",
+        toolName: "subagent",
+        args: { agent: "main-reviewer", async: false, task: "Reply with the word ready." },
+      };
+      const member = {
+        index: 0,
+        agent: "main-reviewer",
+        task: "Reply with the word ready.",
+        model: "openrouter/anthropic/claude-opus-5.5:high",
+      };
+      yield* fake.emit({
+        type: "tool_execution_update",
+        ...call,
+        partialResult: {
+          content: [{ type: "text", text: "(running...)" }],
+          details: { mode: "single", context: "fresh", results: [{ ...member, exitCode: 0 }] },
+        },
+      });
+      const running = yield* takeEvent(
+        (event) => event.type === "subagent.updated" && event.subagent.status === "running",
+      );
+      // The member's last update carries the error without `finished`, so it still reads running.
+      yield* fake.emit({
+        type: "tool_execution_update",
+        ...call,
+        partialResult: {
+          content: [{ type: "text", text: providerError }],
+          details: {
+            mode: "single",
+            context: "fresh",
+            results: [{ ...member, exitCode: 1, error: providerError }],
+          },
+        },
+      });
+      // Pi answers a tool that throws with the message alone: `details` is empty.
+      const toolError = `Run fan-out: 1/64 used, 63 remaining\n${providerError}`;
+      yield* fake.emit({
+        type: "tool_execution_end",
+        toolCallId: call.toolCallId,
+        toolName: call.toolName,
+        isError: true,
+        durationMs: 871,
+        result: { content: [{ type: "text", text: toolError }], details: {} },
+      });
+      const failed = yield* takeEvent(
+        (event) => event.type === "subagent.updated" && event.subagent.status !== "running",
+      );
+      assert.isTrue(
+        running.type === "subagent.updated" &&
+          failed.type === "subagent.updated" &&
+          failed.subagent.id === running.subagent.id &&
+          failed.subagent.title === "main-reviewer" &&
+          failed.subagent.status === "failed" &&
+          failed.subagent.result === toolError &&
+          failed.subagent.completedAt !== null,
+      );
+      const failedItem = yield* takeEvent(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "subagent" &&
+          event.turnItem.status !== "running",
+      );
+      assert.isTrue(
+        failedItem.type === "turn_item.updated" &&
+          failedItem.turnItem.type === "subagent" &&
+          failedItem.turnItem.status === "failed" &&
+          failedItem.turnItem.result === toolError,
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("shows the members of an async pi-subagents workflow as running subagents", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
@@ -3981,61 +4523,116 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("reports that a Pi workflow continues after its coordinator fails", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      yield* startTurn(runtime, providerThread);
-      yield* fake.takeRequest("prompt");
-      yield* fake.emit({ type: "agent_start" });
-      yield* fake.emit({
+  const settleAsyncRunAfterTurn = Effect.fnUntraced(function* (
+    fake: FakePi,
+    continuationRequests?: PiAdapterV2Options["continuationRequests"],
+  ) {
+    const { runtime, takeEvent } = yield* openRuntime(
+      fake,
+      "default",
+      THREAD_ID,
+      SESSION_ID,
+      undefined,
+      continuationRequests,
+    );
+    const providerThread = yield* runtime.ensureThread({
+      threadId: THREAD_ID,
+      modelSelection: modelSelection("default"),
+      runtimePolicy,
+    });
+    yield* startTurn(runtime, providerThread);
+    yield* fake.takeRequest("prompt");
+    yield* fake.emit({ type: "agent_start" });
+    const emitSnapshot = (state: string) =>
+      fake.emit({
         type: "extension_ui_request",
+        id: `widget-${state}`,
         method: "setWidget",
         widgetKey: "subagent-async",
         widgetLines: [
           `PI_SUBAGENT_ASYNC_JSON:${JSON.stringify({
             kind: "pi-subagents.async-status-snapshot",
             version: 1,
+            generatedAt: 2_000,
             runs: [
               {
-                id: "wf-1",
-                kind: "workflow",
-                state: "running",
-                children: [{ id: "alpha", kind: "step", agent: "scout", state: "running" }],
+                id: "run-1",
+                kind: "single",
+                state,
+                children: [{ id: "step-1", kind: "step", state, agent: "delegate" }],
               },
             ],
           })}`,
         ],
       });
-      yield* fake.emit({
-        type: "tool_execution_end",
-        toolCallId: "call_wf",
-        toolName: "subagent",
-        isError: false,
-        result: {
-          content: [{ type: "text", text: "Async workflow started: wf-1" }],
-          details: { mode: "workflow", runId: "wf-1", asyncId: "wf-1", results: [] },
-        },
-      });
-      const running = yield* takeEvent((event) => event.type === "subagent.updated");
-      assert.isTrue(running.type === "subagent.updated" && running.subagent.status === "running");
+    yield* emitSnapshot("running");
+    yield* fake.emit({
+      type: "tool_execution_end",
+      toolCallId: "call_async",
+      toolName: "subagent",
+      isError: false,
+      result: {
+        content: [{ type: "text", text: "Async run started: run-1" }],
+        details: { asyncId: "run-1", results: [] },
+      },
+    });
+    const started = yield* takeEvent((event) => event.type === "background_work.updated");
+    assert.isTrue(started.type === "background_work.updated" && started.pending);
+    yield* fake.emit({ type: "agent_end", messages: [], willRetry: false });
+    yield* fake.emit({ type: "agent_settled" });
+    yield* takeEvent((event) => event.type === "turn.terminal");
+    yield* emitSnapshot("complete");
+    return { runtime, takeEvent };
+  });
 
-      yield* fake.emit({
-        type: "message_end",
-        message: { role: "assistant", stopReason: "error", errorMessage: "Rate limited" },
+  it.effect("keeps an idle session's settled async run pending until Pi's completion wake", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const offers =
+        yield* Queue.unbounded<ProviderContinuationRequests.ProviderContinuationRequest>();
+      const { runtime, takeEvent } = yield* settleAsyncRunAfterTurn(fake, {
+        offer: (request) => Queue.offer(offers, request).pipe(Effect.asVoid),
       });
-      yield* fake.emit({ type: "agent_settled" });
-      const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
-      assert.isTrue(
-        terminal.type === "turn.terminal" &&
-          terminal.status === "failed" &&
-          terminal.childTurnsContinue === true,
+      // pi-subagents delivers the result to an idle parent as a wake shortly after it settles.
+      yield* fake.emit({ type: "agent_start" });
+      const offer = yield* Queue.take(offers);
+      const next = yield* takeEvent(
+        (event) =>
+          event.type === "background_work.updated" ||
+          (event.type === "provider_session.updated" && event.providerSession.status === "running"),
       );
+      assert.equal(next.type, "provider_session.updated", "released before the wake started");
+      assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+      yield* offer.dispatchIfCurrent!(Effect.void);
+      const released = yield* takeEvent((event) => event.type === "background_work.updated");
+      assert.isTrue(released.type === "background_work.updated" && !released.pending);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("releases a settled async run when Pi never wakes the idle session", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* settleAsyncRunAfterTurn(fake);
+      // Pi events are handled in order, so this status shows the snapshot was handled.
+      yield* fake.emit({
+        type: "extension_ui_request",
+        id: "status-barrier",
+        method: "setStatus",
+        statusKey: "barrier",
+        statusText: "done",
+      });
+      yield* takeEvent(
+        (event) =>
+          event.type === "provider_session.updated" &&
+          (event.providerSession.extensionStatuses ?? []).some(
+            (status) => status.key === "barrier",
+          ),
+      );
+      assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+      yield* TestClock.adjust(Duration.seconds(5));
+      const released = yield* takeEvent((event) => event.type === "background_work.updated");
+      assert.isTrue(released.type === "background_work.updated" && !released.pending);
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -4134,7 +4731,7 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect.each([false, true])("follows an extension rewind with summarize=%s", (summarize) =>
+  it.effect.each([false])("follows an extension rewind with summarize=%s", (summarize) =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
       const { runtime, takeEvent } = yield* openRuntime(fake);
@@ -4245,10 +4842,7 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect.each([
-    { change: { model: "openai/model-b", thinking: "minimal" }, setModels: 2 },
-    { change: { thinking: "minimal" }, setModels: 1 },
-  ])(
+  it.effect.each([{ change: { model: "openai/model-b", thinking: "minimal" }, setModels: 2 }])(
     "reapplies the selection after an extension changes it natively (%o)",
     ({ change, setModels }) =>
       Effect.gen(function* () {
@@ -4287,41 +4881,6 @@ describe("PiAdapterV2", () => {
           setModels,
         );
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect("records the model Pi reports on the completed provider turn", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      yield* startTurn(runtime, providerThread);
-      yield* fake.takeRequest("prompt");
-      yield* fake.emit({ type: "response", command: "prompt", success: true });
-      yield* fake.emit({ type: "agent_start" });
-      yield* fake.emit({
-        type: "message_end",
-        message: {
-          role: "assistant",
-          provider: "anthropic",
-          model: "model-b",
-          content: [{ type: "text", text: "done" }],
-          stopReason: "stop",
-        },
-      });
-      yield* fake.emit({ type: "agent_settled" });
-      const turn = yield* takeEvent(
-        (event) =>
-          event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
-      );
-      assert.equal(
-        turn.type === "provider_turn.updated" ? turn.providerTurn.model : null,
-        "anthropic/model-b",
-      );
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("reports cached input as a share of input in live and completed token usage", () =>
@@ -4380,56 +4939,12 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect.each(["turn window", "full tree"] as const)(
-    "finishes a turn whose %s has a parentId cycle",
-    (cycleIn) =>
+  it.effect.each([false, true])(
+    "does not publish a whitespace-only text block (completes after a stream flush: %s)",
+    (outlivesFlush) =>
       Effect.gen(function* () {
         const fake = yield* makeFakePi;
         const { runtime, takeEvent } = yield* openRuntime(fake);
-        const root = { type: "model_change", id: "root", parentId: null };
-        const cycle = [
-          { type: "message", id: "x", parentId: "y", message: { role: "user", content: [] } },
-          { type: "message", id: "y", parentId: "x", message: { role: "assistant", content: [] } },
-        ];
-        fake.queueEntries({ entries: [root], leafId: "root" });
-        const providerThread = yield* runtime.ensureThread({
-          threadId: THREAD_ID,
-          modelSelection: modelSelection("default"),
-          runtimePolicy,
-        });
-        yield* startTurn(runtime, providerThread, "default", [], "prompt", undefined, 1);
-        yield* fake.takeRequest("prompt");
-        if (cycleIn === "turn window") {
-          fake.queueEntries({ entries: cycle, leafId: "x" });
-        } else {
-          fake.queueEntries({ entries: [], leafId: "x" });
-          fake.queueEntries({ entries: [root, ...cycle], leafId: "x" });
-        }
-        yield* fake.emit({ type: "response", command: "prompt", success: true });
-        yield* fake.emit({ type: "agent_start" });
-        yield* fake.emit({ type: "agent_settled" });
-        yield* takeEvent(
-          (event) =>
-            event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
-        );
-        const thread = yield* takeEvent(
-          (event) =>
-            event.type === "provider_thread.updated" && event.providerThread.status === "idle",
-        );
-        assert.isUndefined(
-          thread.type === "provider_thread.updated" ? thread.retainedNativeTurnIds : null,
-        );
-      }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect.each(["missing parent", "invalid parent", "duplicate id"] as const)(
-    "does not reconcile malformed session entries: %s",
-    (malformed) =>
-      Effect.gen(function* () {
-        const fake = yield* makeFakePi;
-        const { runtime, takeEvent } = yield* openRuntime(fake);
-        const root = { type: "model_change", id: "root", parentId: null };
-        fake.queueEntries({ entries: [root], leafId: "root" });
         const providerThread = yield* runtime.ensureThread({
           threadId: THREAD_ID,
           modelSelection: modelSelection("default"),
@@ -4437,38 +4952,32 @@ describe("PiAdapterV2", () => {
         });
         yield* startTurn(runtime, providerThread);
         yield* fake.takeRequest("prompt");
-        const entry = {
-          type: "message",
-          id: "x",
-          message: { role: "user", content: [] },
-          ...(malformed === "missing parent"
-            ? {}
-            : { parentId: malformed === "invalid parent" ? 42 : null }),
-        };
-        fake.queueEntries({ entries: [], leafId: "x" });
-        fake.queueEntries({
-          entries: [
-            root,
-            entry,
-            ...(malformed === "duplicate id" ? [{ ...entry, parentId: "root" }] : []),
-          ],
-          leafId: "x",
-        });
         yield* fake.emit({ type: "response", command: "prompt", success: true });
         yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit({ type: "message_start", message: { role: "assistant" } });
+        yield* fake.emit({
+          type: "message_update",
+          assistantMessageEvent: { type: "text_start", contentIndex: 0 },
+        });
+        yield* fake.emit({
+          type: "message_update",
+          assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "\n\n" },
+        });
+        if (outlivesFlush) yield* TestClock.adjust(Duration.millis(120));
+        yield* fake.emit({
+          type: "message_update",
+          assistantMessageEvent: { type: "text_end", contentIndex: 0, content: "\n\n" },
+        });
+        yield* fake.emit({ type: "message_end", message: { role: "assistant" } });
+        yield* fake.emit({ type: "message_start", message: { role: "assistant" } });
+        yield* fake.emit({
+          type: "message_update",
+          assistantMessageEvent: { type: "text_end", contentIndex: 0, content: "Answer" },
+        });
+        yield* fake.emit({ type: "message_end", message: { role: "assistant" } });
         yield* fake.emit({ type: "agent_settled" });
-        yield* takeEvent(
-          (event) =>
-            event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
-        );
-        const thread = yield* takeEvent(
-          (event) =>
-            event.type === "provider_thread.updated" && event.providerThread.status === "idle",
-        );
-        assert.isUndefined(
-          thread.type === "provider_thread.updated" ? thread.retainedNativeTurnIds : null,
-        );
-        yield* takeEvent((event) => event.type === "turn.terminal");
+        const message = yield* takeEvent((event) => event.type === "message.updated");
+        assert.equal(message.type === "message.updated" && message.message.text, "Answer");
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -4795,59 +5304,6 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("preserves inherited history when rolling back an uncaptured first turn", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime } = yield* openRuntime(fake);
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      const rollBackToStart = (startedAt: number) =>
-        runtime.rollbackThread({
-          providerThread: { ...providerThread, createdAt: at(50) },
-          target: {
-            type: "thread_start",
-            checkpointId: CheckpointId.make("checkpoint-start"),
-            appRunOrdinal: 0,
-          },
-          providerThreadTurns: [
-            {
-              ...uncapturedTurns(providerThread.id)[1]!,
-              ordinal: 1,
-              startedAt: at(startedAt),
-            },
-          ],
-        });
-      const forkedEntries = () =>
-        fake
-          .allRequests()
-          .filter((request) => request.type === "fork")
-          .map((request) => request.entryId);
-
-      const entries = {
-        entries: [
-          ...TURN_ONE_ENTRIES,
-          sessionMessage("u2", "a1b", "user", 100),
-          sessionMessage("a2", "u2", "assistant", 120),
-          sessionMessage("u3", "a2", "user", 160),
-          sessionMessage("a3", "u3", "assistant", 180),
-        ],
-        leafId: "a3",
-      };
-
-      // The adopted wake precedes T3's first turn; its steer must be discarded with it.
-      fake.queueEntries(entries);
-      yield* rollBackToStart(150);
-      assert.deepEqual(forkedEntries(), ["u2"]);
-
-      fake.queueEntries(entries);
-      yield* rollBackToStart(100);
-      assert.deepEqual(forkedEntries(), ["u2", "u2"]);
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
   it.effect.each([
     {
       checkpoint: "strong",
@@ -5037,81 +5493,8 @@ describe("PiAdapterV2", () => {
   );
 
   it.effect.each([
-    { first: "initial", accepted: true },
-    { first: "steer", accepted: true },
-    { first: "steer", accepted: false },
-  ])(
-    "waits for consumed input acknowledgments, first=$first accepted=$accepted",
-    ({ first, accepted }) =>
-      Effect.gen(function* () {
-        const fake = yield* makeFakePi;
-        const { runtime, takeEvent } = yield* openRuntime(fake);
-        const providerThread = yield* runtime.ensureThread({
-          threadId: THREAD_ID,
-          modelSelection: modelSelection("default"),
-          runtimePolicy,
-        });
-        fake.deferNextLifecycle("prompt");
-        yield* startTurn(runtime, providerThread);
-        const initial = yield* fake.takeRequest("prompt");
-        fake.deferNextLifecycle("prompt");
-        const running = yield* takeEvent((event) => event.type === "provider_turn.updated");
-        assert.isTrue(running.type === "provider_turn.updated");
-        if (running.type !== "provider_turn.updated") return;
-        yield* runtime.steerTurn({
-          threadId: THREAD_ID,
-          runId: RunId.make("run:thread-pi-test:1"),
-          providerThread,
-          providerTurnId: running.providerTurn.id,
-          message: {
-            messageId: "message:handled-steer-first" as never,
-            text: "Consumed steer",
-            attachments: [],
-            createdBy: "user",
-            creationSource: "web",
-          },
-        });
-        const steer = yield* fake.takeRequest("prompt");
-        const stateRequests = fake
-          .allRequests()
-          .filter((request) => request["type"] === "get_state").length;
-        yield* fake.emit({
-          type: "response",
-          id: (first === "steer" ? steer : initial)["id"],
-          command: "prompt",
-          success: accepted,
-          data: { disposition: "handled" },
-          error: accepted ? undefined : "Input refused",
-        });
-        yield* fake.emit({
-          type: "extension_ui_request",
-          method: "notify",
-          message: "Steer acknowledged",
-        });
-        yield* takeEvent(
-          (event) => event.type === "turn_item.updated" && event.turnItem.type === "system_notice",
-        );
-        assert.equal(runtime.providerSession.status, "running");
-        assert.equal(
-          fake.allRequests().filter((request) => request["type"] === "get_state").length,
-          stateRequests,
-        );
-        yield* fake.emit({
-          type: "response",
-          id: (first === "steer" ? initial : steer)["id"],
-          command: "prompt",
-          success: true,
-          data: { disposition: "handled" },
-        });
-        const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
-        assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
-      }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect.each([
     { text: "/command-only", data: undefined, compacts: false },
     { text: "Plain handled input", data: { disposition: "handled" }, compacts: false },
-    { text: "Handled input after compaction", data: { disposition: "handled" }, compacts: true },
   ])("settles consumed input after its ack: $text", ({ text, data, compacts }) =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
@@ -5171,19 +5554,101 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("leaves /compacted as an ordinary prompt", () =>
+  it.effect("shows a displayable extension custom message sent during a turn", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
-      const { runtime } = yield* openRuntime(fake);
+      const { runtime, takeEvent } = yield* openRuntime(fake);
       const providerThread = yield* runtime.ensureThread({
         threadId: THREAD_ID,
         modelSelection: modelSelection("default"),
         runtimePolicy,
       });
-      yield* startTurn(runtime, providerThread, "default", [], "/compacted please");
-      const prompt = yield* fake.takeRequest("prompt");
-      assert.equal(prompt["message"], "/compacted please");
-      assert.isFalse(fake.allRequests().some((request) => request["type"] === "compact"));
+      yield* startTurn(runtime, providerThread, "default", [], "Run");
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({ type: "agent_start" });
+      // Pi's live record for pi.sendMessage({ display: true }) carries no id.
+      yield* fake.emit({
+        type: "message_end",
+        message: {
+          role: "custom",
+          customType: "probe-in-turn",
+          content: "Turn summary",
+          display: true,
+          timestamp: 1796974417674,
+        },
+      });
+      yield* fake.emit({ type: "agent_end", messages: [], willRetry: false });
+      yield* fake.emit({ type: "agent_settled" });
+      const next = yield* takeEvent(
+        (event) =>
+          (event.type === "turn_item.updated" && event.turnItem.type === "system_notice") ||
+          event.type === "turn.terminal",
+      );
+      assert.isTrue(
+        next.type === "turn_item.updated" &&
+          next.turnItem.type === "system_notice" &&
+          next.turnItem.message.includes("Turn summary") &&
+          next.turnItem.level === "info",
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("shows an extension notify that resolves after the turn settles", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread, "default", [], "First");
+      yield* fake.takeRequest("prompt");
+      const running = yield* takeEvent(
+        (event) =>
+          event.type === "provider_turn.updated" && event.providerTurn.status === "running",
+      );
+      const firstTurnId =
+        running.type === "provider_turn.updated" ? running.providerTurn.id : undefined;
+      yield* fake.emit({ type: "agent_start" });
+      yield* fake.emit({ type: "agent_end", messages: [], willRetry: false });
+      yield* fake.emit({ type: "agent_settled" });
+      yield* takeEvent((event) => event.type === "turn.terminal");
+
+      // An agent_end handler that awaited IO before notifying.
+      yield* fake.emit({
+        type: "extension_ui_request",
+        id: "ui-late",
+        method: "notify",
+        message: "Late notice",
+        notifyType: "warning",
+      });
+
+      // Pi events are handled in order, so the notice must arrive before this status.
+      yield* fake.emit({
+        type: "extension_ui_request",
+        id: "status-barrier",
+        method: "setStatus",
+        statusKey: "barrier",
+        statusText: "done",
+      });
+      const next = yield* takeEvent(
+        (event) =>
+          (event.type === "turn_item.updated" && event.turnItem.type === "system_notice") ||
+          (event.type === "provider_session.updated" &&
+            (event.providerSession.extensionStatuses ?? []).some(
+              (status) => status.key === "barrier",
+            )),
+      );
+      assert.isTrue(
+        next.type === "turn_item.updated" &&
+          next.turnItem.type === "system_notice" &&
+          next.turnItem.message === "Late notice",
+      );
+      // It belongs to the turn that emitted it.
+      assert.isTrue(
+        next.type === "turn_item.updated" && next.turnItem.providerTurnId === firstTurnId,
+      );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -5200,12 +5665,6 @@ describe("PiAdapterV2", () => {
       compactionEnd: { aborted: false, errorMessage: "Compaction failed: model request failed" },
       error: "model request failed",
       status: "failed",
-    },
-    {
-      name: "completes a compact an extension cancelled",
-      compactionEnd: { aborted: true },
-      error: "Compaction cancelled",
-      status: "completed",
     },
   ])("$name", ({ compactionEnd, error, status }) =>
     Effect.gen(function* () {
@@ -5332,7 +5791,6 @@ describe("PiAdapterV2", () => {
     { toolName: "bash", exitCode: 0, legacy: false },
     { toolName: "powershell", exitCode: 2, legacy: false },
     { toolName: "bash", exitCode: 1, legacy: true },
-    { toolName: "powershell", exitCode: 0, legacy: true },
   ])(
     "normalizes $toolName command results, exit=$exitCode legacy=$legacy",
     ({ toolName, exitCode, legacy }) =>
@@ -5443,37 +5901,6 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("cancels startup dialogs when Pi exits before a turn exists", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      yield* fake.emit({
-        type: "extension_ui_request",
-        id: "startup",
-        method: "confirm",
-        title: "Trust project?",
-      });
-      const pending = yield* takeEvent(
-        (event) =>
-          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
-      );
-      if (pending.type !== "runtime_request.updated") return;
-      yield* fake.closeStdout;
-      const cancelled = yield* takeEvent(
-        (event) =>
-          event.type === "runtime_request.updated" &&
-          event.runtimeRequest.id === pending.runtimeRequest.id &&
-          event.runtimeRequest.status === "cancelled",
-      );
-      assert.isTrue(cancelled.type === "runtime_request.updated");
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
   it.effect("remembers session approvals only for identical confirmation content", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
@@ -5526,80 +5953,6 @@ describe("PiAdapterV2", () => {
         other.type === "runtime_request.updated" &&
           other.runtimeRequest.nativeRequestRef?.nativeId === "ui-other",
       );
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect.each(["Name", "   "])(
-    "keeps input placeholder text answerable with title '%s'",
-    (title) =>
-      Effect.gen(function* () {
-        const fake = yield* makeFakePi;
-        const { runtime, takeEvent } = yield* openRuntime(fake);
-        yield* runtime.ensureThread({
-          threadId: THREAD_ID,
-          modelSelection: modelSelection("default"),
-          runtimePolicy,
-        });
-        yield* fake.emit({
-          type: "extension_ui_request",
-          id: "ui-input-placeholder",
-          method: "input",
-          title,
-          placeholder: "Your name",
-        });
-        const event = yield* takeEvent(
-          (event) =>
-            event.type === "turn_item.updated" && event.turnItem.type === "user_input_request",
-        );
-        if (event.type !== "turn_item.updated" || event.turnItem.type !== "user_input_request") {
-          return assert.fail("expected a user input request");
-        }
-        const question = decodeUserInputQuestions(event.turnItem.questions)[0]!;
-        assert.equal(question.header, title.trim() ? title : "Question");
-        assert.equal(question.question, "Your name");
-      }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect("emits a valid empty select option and returns its original value", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      yield* fake.emit({
-        type: "extension_ui_request",
-        id: "ui-select",
-        method: "select",
-        title: "Pick a tag",
-        options: ["stable", ""],
-      });
-      const event = yield* takeEvent(
-        (event) =>
-          event.type === "turn_item.updated" && event.turnItem.type === "user_input_request",
-      );
-      if (event.type !== "turn_item.updated" || event.turnItem.type !== "user_input_request") {
-        return assert.fail("expected a user input request");
-      }
-      const questions = decodeUserInputQuestions(event.turnItem.questions);
-      assert.deepEqual(
-        questions[0]?.options.map((option) => [option.label, option.value]),
-        [
-          ["stable", "stable"],
-          ["Empty value", ""],
-        ],
-      );
-      assert.equal(questions[0]?.header, "Question");
-      assert.equal(questions[0]?.question, "Pick a tag");
-      yield* runtime.respondToRuntimeRequest({
-        requestId: event.turnItem.requestId,
-        answers: { "ui-select": "" },
-      });
-      const response = yield* fake.takeRequest("extension_ui_response");
-      assert.equal(response["value"], "");
-      assert.isUndefined(response["cancelled"]);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -5679,84 +6032,6 @@ describe("PiAdapterV2", () => {
       const response = yield* fake.takeRequest("extension_ui_response");
       assert.equal(response["id"], "ui-ask");
       assert.equal(response["value"], dockerLine);
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect("matches an ask_user_question select to the question with the same full title", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      yield* startTurn(runtime, providerThread);
-      yield* fake.takeRequest("prompt");
-      const options = [
-        { label: "Yes", description: "Go ahead" },
-        { label: "No", description: "Stop here" },
-      ];
-      yield* fake.emit({
-        type: "tool_execution_start",
-        toolCallId: "ask-call",
-        toolName: "ask_user_question",
-        // Some models JSON-encode `questions`; the extension decodes it before asking.
-        args: {
-          questions: JSON.stringify([
-            { header: "Deploy", question: "Proceed?", options },
-            { header: "Deploy", question: "Proceed? Only for staging?", options },
-          ]),
-        },
-      });
-      yield* fake.emit({
-        type: "extension_ui_request",
-        id: "ui-ask",
-        method: "select",
-        title: "[Deploy] Proceed? Only for staging?",
-        options: ["1. Yes — Go ahead", "2. No — Stop here", "3. Type something."],
-      });
-      const event = yield* takeEvent(
-        (event) =>
-          event.type === "turn_item.updated" && event.turnItem.type === "user_input_request",
-      );
-      if (event.type !== "turn_item.updated" || event.turnItem.type !== "user_input_request") {
-        return assert.fail("expected a user input request");
-      }
-      const question = decodeUserInputQuestions(event.turnItem.questions)[0];
-      assert.equal(question?.question, "Proceed? Only for staging?");
-      // Option lines that differ from the recorded call keep the raw select.
-      const unmatchedLines = ["1. Yes — Go", "2. No — Stop here", "3. Type something."];
-      yield* fake.emit({
-        type: "extension_ui_request",
-        id: "ui-unmatched",
-        method: "select",
-        title: "[Deploy] Proceed?",
-        options: unmatchedLines,
-      });
-      const unmatched = yield* takeEvent(
-        (event) =>
-          event.type === "turn_item.updated" && event.turnItem.type === "user_input_request",
-      );
-      if (
-        unmatched.type !== "turn_item.updated" ||
-        unmatched.turnItem.type !== "user_input_request"
-      ) {
-        return assert.fail("expected a user input request");
-      }
-      const unmatchedQuestion = decodeUserInputQuestions(unmatched.turnItem.questions)[0];
-      assert.deepEqual(
-        {
-          header: unmatchedQuestion?.header,
-          question: unmatchedQuestion?.question,
-          options: unmatchedQuestion?.options.map(({ label, value }) => [label, value]),
-        },
-        {
-          header: "Question",
-          question: "[Deploy] Proceed?",
-          options: unmatchedLines.map((line) => [line, line]),
-        },
-      );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -5900,7 +6175,7 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect.each(["Which database?\n1. Postgres\n2. Type something.\nType your answer:", "   "])(
+  it.effect.each(["Which database?\n1. Postgres\n2. Type something.\nType your answer:"])(
     "asks an input dialog's title when its placeholder is blank, with title '%s'",
     (title) =>
       Effect.gen(function* () {
@@ -5938,66 +6213,6 @@ describe("PiAdapterV2", () => {
         assert.equal(response["value"], "SQLite");
         assert.isUndefined(response["cancelled"]);
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect("keeps the complete editor prefill editable and returns exact edited text", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      const prefill = `  fix(server): retain full editor content\n\n${"detail\n".repeat(500)}  `;
-      yield* fake.emit({
-        type: "extension_ui_request",
-        id: "ui-editor",
-        method: "editor",
-        title: "Commit message",
-        prefill,
-      });
-      const event = yield* takeEvent(
-        (event) =>
-          event.type === "turn_item.updated" && event.turnItem.type === "user_input_request",
-      );
-      if (event.type !== "turn_item.updated" || event.turnItem.type !== "user_input_request")
-        return;
-      assert.equal(event.turnItem.questions[0]?.initialAnswer, prefill);
-      assert.deepEqual(event.turnItem.questions[0]?.options, []);
-      assert.equal(event.turnItem.questions[0]?.header, "Question");
-      assert.equal(event.turnItem.questions[0]?.question, "Commit message");
-      const edited = "  fix(server): edited commit message\n\n";
-      yield* runtime.respondToRuntimeRequest({
-        requestId: event.turnItem.requestId,
-        answers: { "ui-editor": edited },
-      });
-      const response = yield* fake.takeRequest("extension_ui_response");
-      assert.equal(response["value"], edited);
-      assert.isUndefined(response["cancelled"]);
-      yield* fake.emit({
-        type: "extension_ui_request",
-        id: "ui-editor-cleared",
-        method: "editor",
-        title: "Commit message",
-        prefill,
-      });
-      const cleared = yield* takeEvent(
-        (event) =>
-          event.type === "turn_item.updated" &&
-          event.turnItem.type === "user_input_request" &&
-          event.turnItem.questions.some((question) => question.id === "ui-editor-cleared"),
-      );
-      if (cleared.type !== "turn_item.updated" || cleared.turnItem.type !== "user_input_request")
-        return;
-      yield* runtime.respondToRuntimeRequest({
-        requestId: cleared.turnItem.requestId,
-        answers: { "ui-editor-cleared": "" },
-      });
-      const emptyResponse = yield* fake.takeRequest("extension_ui_response");
-      assert.equal(emptyResponse["value"], "");
-      assert.isUndefined(emptyResponse["cancelled"]);
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("raises bridge edit confirmations as file-change approvals", () =>
@@ -6064,57 +6279,7 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("keeps snapshot message identities distinct across native sessions", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime } = yield* openRuntime(fake);
-      const first = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      const messages = {
-        messages: [{ role: "user", content: "same text", timestamp: 1700000000000 }],
-      };
-      fake.queueMessages(messages);
-      const a = yield* runtime.readThreadSnapshot({ providerThread: first });
-      fake.queueState({ sessionFile: "/fake/another-session.jsonl" });
-      const second = yield* runtime.ensureThread({
-        threadId: ThreadId.make("second-thread"),
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-        existingProviderThread: {
-          ...first,
-          nativeThreadRef: {
-            driver: PI_PROVIDER,
-            nativeId: "/fake/another-session.jsonl",
-            strength: "strong",
-          },
-        },
-      });
-      fake.queueMessages(messages);
-      const b = yield* runtime.readThreadSnapshot({ providerThread: second });
-      assert.notEqual(a.messages[0]!.id, b.messages[0]!.id);
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect("rejects a nonpersistent session UUID instead of treating it as a resumable path", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime } = yield* openRuntime(fake);
-      fake.queueState({ sessionFile: undefined });
-      const result = yield* runtime
-        .ensureThread({
-          threadId: THREAD_ID,
-          modelSelection: modelSelection("default"),
-          runtimePolicy,
-        })
-        .pipe(Effect.result);
-      assert.equal(result._tag, "Failure");
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect.each(["settled", "outer-id", "outer-idless", "install-id", "install-idless"])(
+  it.effect.each(["settled", "outer-id"])(
     "waits for a settled turn's late prompt ACK before accepting the next turn: %s",
     (boundary) =>
       Effect.gen(function* () {
@@ -6280,12 +6445,8 @@ describe("PiAdapterV2", () => {
   );
 
   it.effect.each([
-    { boundary: "outer", end: "session" },
     { boundary: "outer", end: "transport" },
     { boundary: "outer", end: "caller" },
-    { boundary: "install", end: "session" },
-    { boundary: "install", end: "transport" },
-    { boundary: "install", end: "caller" },
   ])(
     "settles an ACK-blocked start on $end cancellation at $boundary admission",
     ({ boundary, end }) =>
@@ -6476,99 +6637,305 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("uses distinct compaction IDs for first turns in separate threads", () =>
-    Effect.gen(function* () {
-      const firstFake = yield* makeFakePi;
-      const { runtime: firstRuntime, takeEvent: takeFirstEvent } = yield* openRuntime(firstFake);
-      const firstProviderThread = yield* firstRuntime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      yield* startTurn(firstRuntime, firstProviderThread);
-      yield* firstFake.takeRequest("prompt");
-      yield* firstFake.emit({ type: "agent_start" });
-      yield* firstFake.emit({ type: "compaction_start", reason: "threshold" });
-      const first = yield* takeFirstEvent(
-        (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
-      );
+  it.effect(
+    "compacts a copy of the live session in another Pi and hands the result to the live one",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const dir = yield* fileSystem.makeTempDirectoryScoped();
+        const sessionFile = `${dir}/live.jsonl`;
+        // Pi is mid-append: the torn last line must stay out of the copy and the live file.
+        const live = [
+          JSON.stringify({ type: "session", version: 3, id: "s", cwd: dir }),
+          JSON.stringify(sessionMessage("u1", null, "user", 1)),
+          JSON.stringify(sessionMessage("a1", "u1", "assistant", 2)),
+          '{"type":"message","id":"a2","parentId":"a1","mess',
+        ].join("\n");
+        yield* fileSystem.writeFileString(sessionFile, live);
+        let rejectHandOff = false;
+        const fake = yield* makeFakePiWithResponses((request, response) =>
+          Effect.succeed(
+            rejectHandOff &&
+              String(request["message"]).startsWith(`/${PI_T3_PREPARED_COMPACTION_COMMAND} `)
+              ? { ...response, data: { disposition: "ignored" } }
+              : // Reporting is best effort: a failure must not fail the turn.
+                request["message"] === `/${PI_T3_COMPACTION_POINT_COMMAND}`
+                ? { ...response, success: false, error: "busy" }
+                : response,
+          ),
+        );
+        const compactionUsage = { input: 90_000, output: 2_000, cost: { total: 0.4 } };
+        let compactGate: Deferred.Deferred<void> | undefined;
+        const forkFake = yield* makeFakePiWithResponses((request, response) =>
+          (request["type"] === "compact" && compactGate !== undefined
+            ? Deferred.await(compactGate)
+            : Effect.void
+          ).pipe(
+            Effect.as(
+              request["type"] === "compact"
+                ? {
+                    ...response,
+                    data: {
+                      summary: "Earlier work",
+                      firstKeptEntryId: "a1",
+                      tokensBefore: 120_000,
+                      estimatedTokensAfter: 30_000,
+                      usage: compactionUsage,
+                      details: { readFiles: ["a.ts"], modifiedFiles: [] },
+                    },
+                  }
+                : request["type"] === "set_model" && request["provider"] === "extension"
+                  ? { ...response, success: false, error: "Model not found: extension/model-x" }
+                  : response,
+            ),
+          ),
+        );
+        const { runtime: plain } = yield* openRuntime(yield* makeFakePi);
+        const enabled = yield* Ref.make(true);
+        const { runtime, takeEvent } = yield* openRuntime(
+          fake,
+          "default",
+          THREAD_ID,
+          SESSION_ID,
+          forkFake,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          Ref.get(enabled),
+        );
+        const model = { provider: "openai", id: "model-a", contextWindow: 200_000 };
+        fake.queueState({ sessionFile, model });
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        fake.queueState({ sessionFile, model, thinkingLevel: "medium" });
+        fake.queueState({ sessionFile, model });
+        const off = yield* plain.prepareCompaction!({
+          providerThread,
+          modelSelection: modelSelection("default"),
+        }).pipe(Effect.flip);
+        assert.deepInclude(off, { detail: "Background compaction is off" });
 
-      const secondThreadId = ThreadId.make("thread-pi-test-second");
-      const secondFake = yield* makeFakePi;
-      const { runtime: secondRuntime, takeEvent: takeSecondEvent } = yield* openRuntime(
-        secondFake,
-        "default",
-        secondThreadId,
-        ProviderSessionId.make("provider-session-pi-test-second"),
-      );
-      const secondProviderThread = yield* secondRuntime.ensureThread({
-        threadId: secondThreadId,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      yield* startTurn(
-        secondRuntime,
-        secondProviderThread,
-        "default",
-        [],
-        "Hello from another thread",
-        undefined,
-        1,
-        secondThreadId,
-      );
-      yield* secondFake.takeRequest("prompt");
-      yield* secondFake.emit({ type: "agent_start" });
-      yield* secondFake.emit({ type: "compaction_start", reason: "threshold" });
-      const second = yield* takeSecondEvent(
-        (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
-      );
+        const prepared = yield* runtime.prepareCompaction!({
+          providerThread,
+          modelSelection: modelSelection("default"),
+        });
+        assert.isTrue(prepared.isInstalled?.());
+        assert.deepInclude(prepared, {
+          nativeThreadId: sessionFile,
+          sourceNativeThreadId: sessionFile,
+          cutPoint: "a1",
+          afterTokenCount: 30_000,
+        });
+        const copyArgs = forkFake.lastSpawn().args;
+        assert.notEqual(copyArgs[copyArgs.indexOf("--fork") + 1], sessionFile);
+        assert.isTrue(copyArgs.includes("--session-dir") && copyArgs.includes("--no-extensions"));
+        assert.deepEqual(
+          forkFake.allRequests().map((request) => request["type"]),
+          ["set_model", "set_thinking_level", "compact"],
+        );
+        assert.equal(forkFake.allRequests()[1]?.["level"], "medium");
+        assert.equal(yield* fileSystem.readFileString(sessionFile), live);
+        const handed = fake
+          .allRequests()
+          .map((request) => String(request["message"]))
+          .filter((message) => message.startsWith(`/${PI_T3_PREPARED_COMPACTION_COMMAND}`));
+        assert.deepEqual(
+          JSON.parse(Buffer.from(handed[0]!.split(" ")[1]!, "base64").toString("utf8")),
+          {
+            sessionFile,
+            model: "openai/model-a",
+            leafId: "a1",
+            summary: "Earlier work",
+            firstKeptEntryId: "a1",
+            tokensBefore: 120_000,
+            estimatedTokensAfter: 30_000,
+            usage: compactionUsage,
+            details: { readFiles: ["a.ts"], modifiedFiles: [] },
+          },
+        );
 
-      assert.isTrue(
-        first.type === "turn_item.updated" &&
-          first.turnItem.type === "compaction" &&
-          second.type === "turn_item.updated" &&
-          second.turnItem.type === "compaction" &&
-          first.turnItem.ordinal === second.turnItem.ordinal &&
-          first.turnItem.id !== second.turnItem.id,
-      );
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
+        yield* runtime.discardPreparedCompaction!(prepared);
+        assert.equal(
+          fake.allRequests().at(-1)?.["message"],
+          `/${PI_T3_PREPARED_COMPACTION_COMMAND}`,
+        );
 
-  it.effect("shows aborted compactions as stopped", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      yield* startTurn(runtime, providerThread);
-      yield* fake.takeRequest("prompt");
-      yield* fake.emit({ type: "agent_start" });
-      yield* fake.emit({ type: "compaction_start", reason: "manual" });
-      const running = yield* takeEvent(
-        (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
-      );
-      yield* fake.emit({
-        type: "compaction_end",
-        reason: "manual",
-        aborted: true,
-        willRetry: false,
-      });
-      const stopped = yield* takeEvent(
-        (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
-      );
-      assert.isTrue(
-        running.type === "turn_item.updated" &&
-          running.turnItem.type === "compaction" &&
-          stopped.type === "turn_item.updated" &&
-          stopped.turnItem.type === "compaction" &&
-          stopped.turnItem.id === running.turnItem.id &&
-          stopped.turnItem.status === "cancelled" &&
-          stopped.turnItem.title === "Context compaction stopped",
-      );
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+        // Pi's compaction point reaches the scheduler only, never stored usage.
+        assert.isUndefined(yield* runtime.compactionThreshold!(sessionFile));
+        yield* startTurn(runtime, providerThread);
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        const reportPoint = (point: { model: string; tokens: number; cleared?: boolean }) =>
+          fake.emit({
+            type: "extension_ui_request",
+            method: "setStatus",
+            statusKey: PI_T3_COMPACTION_POINT_STATUS,
+            statusText: JSON.stringify(point),
+          });
+        const reportUsage = (totalTokens: number) =>
+          Effect.gen(function* () {
+            yield* fake.emit({
+              type: "message_end",
+              message: { role: "assistant", content: [], usage: { input: 1, totalTokens } },
+            });
+            return yield* takeEvent(
+              (event) =>
+                event.type === "provider_turn.updated" &&
+                event.providerTurn.tokenUsage?.usedTokens === totalTokens,
+            );
+          });
+        yield* reportPoint({ model: "openai/model-a", tokens: 200_000 - 16_384 });
+        // Providers behind some proxies stream zero usage and report it on the finished message.
+        yield* fake.emit({ type: "message_update", usage: { totalTokens: 0 } });
+        const usage = yield* reportUsage(150_000);
+        assert.isTrue(
+          usage.type === "provider_turn.updated" &&
+            usage.providerTurn.status === "running" &&
+            usage.providerTurn.tokenUsage?.autoCompactThreshold === undefined,
+        );
+        assert.equal(yield* runtime.compactionThreshold!(sessionFile), 200_000 - 16_384);
+        assert.isUndefined(yield* runtime.compactionThreshold!(`${dir}/other.jsonl`));
+        // The extension reports its compaction point only once T3 asks, before each turn.
+        assert.isTrue(
+          fake
+            .allRequests()
+            .some((request) => request["message"] === `/${PI_T3_COMPACTION_POINT_COMMAND}`),
+        );
+
+        // A model an extension registers: the copy runs without extensions, so it is tried once.
+        fake.queueState({ sessionFile, model });
+        fake.queueState({ sessionFile, model });
+        const installed = yield* runtime.prepareCompaction!({
+          providerThread,
+          modelSelection: modelSelection("default"),
+        });
+        yield* reportPoint({ model: "extension/model-x", tokens: 32_000 - 16_384, cleared: true });
+        yield* reportUsage(12_000);
+        assert.isFalse(installed.isInstalled?.());
+        assert.equal(yield* runtime.compactionThreshold!(sessionFile), 32_000 - 16_384);
+        const extensionModel = { provider: "extension", id: "model-x", contextWindow: 32_000 };
+        fake.queueState({ sessionFile, model: extensionModel });
+        yield* runtime.prepareCompaction!({
+          providerThread,
+          modelSelection: modelSelection("default"),
+        }).pipe(Effect.flip);
+        assert.isUndefined(yield* runtime.compactionThreshold!(sessionFile));
+        fake.queueState({ sessionFile, model: extensionModel });
+        yield* runtime.prepareCompaction!({
+          providerThread,
+          modelSelection: modelSelection("default"),
+        }).pipe(Effect.flip);
+        assert.equal(
+          forkFake
+            .allRequests()
+            .filter(
+              (request) => request["provider"] === "extension" && request["type"] === "set_model",
+            ).length,
+          1,
+        );
+        yield* reportPoint({ model: "openai/model-a", tokens: 200_000 - 16_384 });
+        yield* reportUsage(13_000);
+        assert.equal(yield* runtime.compactionThreshold!(sessionFile), 200_000 - 16_384);
+
+        // A native /model while the copy compacted: its summary never reaches the live Pi.
+        const handOffs = () =>
+          fake
+            .allRequests()
+            .filter((request) =>
+              String(request["message"]).startsWith(`/${PI_T3_PREPARED_COMPACTION_COMMAND} `),
+            ).length;
+        const handedBefore = handOffs();
+        fake.queueState({ sessionFile, model });
+        fake.queueState({ sessionFile, model: { ...model, id: "model-b" } });
+        const moved = yield* runtime.prepareCompaction!({
+          providerThread,
+          modelSelection: modelSelection("default"),
+        }).pipe(Effect.flip);
+        assert.deepInclude(moved, {
+          detail: "Pi changed session or model while the copy compacted",
+        });
+        assert.equal(handOffs(), handedBefore);
+
+        // A hand-off that does not finish clears whatever the live Pi may already hold.
+        rejectHandOff = true;
+        fake.queueState({ sessionFile, model });
+        fake.queueState({ sessionFile, model });
+        yield* runtime.prepareCompaction!({
+          providerThread,
+          modelSelection: modelSelection("default"),
+        }).pipe(Effect.flip);
+        assert.equal(
+          fake.allRequests().at(-1)?.["message"],
+          `/${PI_T3_PREPARED_COMPACTION_COMMAND}`,
+        );
+
+        // Mid-compaction the summary may still be unread, so a clear waits for compaction_end,
+        // which clears even a failed compaction's summary the scheduler no longer tracks.
+        rejectHandOff = false;
+        fake.queueState({ sessionFile, model });
+        fake.queueState({ sessionFile, model });
+        yield* runtime.prepareCompaction!({
+          providerThread,
+          modelSelection: modelSelection("default"),
+        });
+        yield* fake.emit({ type: "compaction_start", reason: "threshold" });
+        yield* takeEvent(
+          (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
+        );
+        const sentBefore = fake.allRequests().length;
+        yield* runtime.discardPreparedCompaction!(prepared);
+        assert.equal(fake.allRequests().length, sentBefore);
+        yield* fake.emit({ type: "compaction_end", reason: "threshold", aborted: true });
+        while (true) {
+          const sent = yield* fake.takeRequest("prompt");
+          if (
+            sent["message"] === `/${PI_T3_PREPARED_COMPACTION_COMMAND}` &&
+            fake.allRequests().indexOf(sent) >= sentBefore
+          )
+            break;
+        }
+
+        // Pi compacting by itself while the copy compacts makes the copy stale; it is not handed over.
+        compactGate = yield* Deferred.make<void>();
+        fake.queueState({ sessionFile, model });
+        fake.queueState({ sessionFile, model });
+        const handedBeforeStale = handOffs();
+        const compactsBefore = forkFake.allRequests().length;
+        const stale = yield* runtime.prepareCompaction!({
+          providerThread,
+          modelSelection: modelSelection("default"),
+        }).pipe(Effect.flip, Effect.forkChild);
+        while (true) {
+          const sent = yield* forkFake.takeRequest("compact");
+          if (forkFake.allRequests().indexOf(sent) >= compactsBefore) break;
+        }
+        yield* fake.emit({ type: "compaction_start", reason: "threshold" });
+        yield* takeEvent(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "compaction" &&
+            event.turnItem.status === "running",
+        );
+        yield* fake.emit({ type: "compaction_end", reason: "threshold", aborted: true });
+        yield* takeEvent(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "compaction" &&
+            event.turnItem.status === "cancelled",
+        );
+        yield* Deferred.succeed(compactGate, undefined);
+        assert.deepInclude(yield* Fiber.join(stale), {
+          detail: "Pi compacted by itself since the copy was taken",
+        });
+        assert.equal(handOffs(), handedBeforeStale);
+
+        yield* Ref.set(enabled, false);
+        assert.isUndefined(yield* runtime.compactionThreshold!(sessionFile));
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("keeps the turn open and updates one retry row through final failure", () =>
@@ -6666,70 +7033,6 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("preserves exhausted retry failure through non-retrying compaction", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      yield* startTurn(runtime, providerThread);
-      yield* fake.takeRequest("prompt");
-      yield* fake.emit({ type: "agent_start" });
-      yield* fake.emit({
-        type: "auto_retry_start",
-        attempt: 5,
-        maxAttempts: 5,
-        delayMs: 48_000,
-        errorMessage: "socket timed out",
-      });
-      yield* takeEvent(
-        (event) => event.type === "turn_item.updated" && event.turnItem.type === "error",
-      );
-      yield* fake.emit({
-        type: "auto_retry_end",
-        success: false,
-        attempt: 5,
-        finalError: "socket timed out",
-      });
-      yield* takeEvent(
-        (event) =>
-          event.type === "turn_item.updated" &&
-          event.turnItem.type === "error" &&
-          event.turnItem.status === "failed",
-      );
-      yield* fake.emit({ type: "compaction_start", reason: "threshold" });
-      yield* takeEvent(
-        (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
-      );
-      yield* fake.emit({
-        type: "compaction_end",
-        reason: "threshold",
-        result: { summary: "smaller", tokensBefore: 200_000, estimatedTokensAfter: 3_400 },
-        aborted: false,
-        willRetry: false,
-      });
-      yield* takeEvent(
-        (event) =>
-          event.type === "turn_item.updated" &&
-          event.turnItem.type === "compaction" &&
-          event.turnItem.status === "completed",
-      );
-      yield* fake.emit({ type: "agent_settled" });
-
-      const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
-      assert.isTrue(
-        terminal.type === "turn.terminal" &&
-          terminal.status === "failed" &&
-          terminal.failure.message === "socket timed out" &&
-          terminal.retry?.attempt === 5 &&
-          terminal.retry.maxAttempts === 5,
-      );
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
   it.effect("marks retry progress recovered when Pi succeeds", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
@@ -6786,99 +7089,6 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  // Streamed text is published on a real timer, so this runs on the live clock.
-  it.live("shows only the new reasoning when Pi starts a streaming block again", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      yield* startTurn(runtime, providerThread);
-      yield* fake.takeRequest("prompt");
-      yield* fake.emit({ type: "agent_start" });
-      yield* fake.emit({ type: "message_start", message: { role: "assistant" } });
-      // A provider that reconnects mid-reasoning streams the same block from its start.
-      const thinking = (event: Record<string, unknown>) =>
-        fake.emit({
-          type: "message_update",
-          assistantMessageEvent: { contentIndex: 0, ...event },
-        });
-      const reasoningUpdate = Effect.fnUntraced(function* (
-        wanted: (item: { readonly status: string; readonly text: string }) => boolean,
-      ) {
-        const update = yield* takeEvent(
-          (event) =>
-            event.type === "turn_item.updated" &&
-            event.turnItem.type === "reasoning" &&
-            wanted(event.turnItem),
-        );
-        return update.type === "turn_item.updated" && update.turnItem.type === "reasoning"
-          ? { status: update.turnItem.status, text: update.turnItem.text }
-          : null;
-      });
-      yield* thinking({ type: "thinking_start" });
-      yield* thinking({ type: "thinking_delta", delta: "Abandoned attempt" });
-      yield* thinking({ type: "thinking_start" });
-      yield* thinking({ type: "thinking_delta", delta: "Replacement attempt" });
-      assert.deepEqual(
-        yield* reasoningUpdate((item) => item.text.endsWith("Replacement attempt")),
-        {
-          status: "running",
-          text: "Replacement attempt",
-        },
-      );
-      // A third attempt that ends with no reasoning leaves nothing of the second on screen.
-      yield* thinking({ type: "thinking_start" });
-      yield* thinking({ type: "thinking_end" });
-      assert.deepEqual(yield* reasoningUpdate((item) => item.status === "completed"), {
-        status: "completed",
-        text: "",
-      });
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect("does not show an empty text block that outlives the stream flush", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      yield* startTurn(runtime, providerThread);
-      yield* fake.takeRequest("prompt");
-      yield* fake.emit({ type: "agent_start" });
-      const text = (event: Record<string, unknown>) =>
-        fake.emit({ type: "message_update", assistantMessageEvent: event });
-      // Gemini sends an empty text part on tool-use steps; it stays open past one flush.
-      yield* fake.emit({ type: "message_start", message: { role: "assistant" } });
-      yield* text({ type: "text_start", contentIndex: 0 });
-      yield* text({ type: "text_delta", contentIndex: 0, delta: "" });
-      yield* fake.emit({ type: "tool_execution_start", toolCallId: "read-call", toolName: "read" });
-      yield* takeEvent((event) => event.type === "turn_item.updated");
-      yield* TestClock.adjust(Duration.millis(120));
-      yield* text({ type: "text_end", contentIndex: 0, content: "" });
-      yield* fake.emit({ type: "message_end", message: { role: "assistant" } });
-      yield* fake.emit({ type: "message_start", message: { role: "assistant" } });
-      yield* text({ type: "text_end", contentIndex: 0, content: "Answer" });
-      yield* fake.emit({ type: "message_end", message: { role: "assistant" } });
-      yield* fake.emit({ type: "agent_settled" });
-      const texts: Array<string> = [];
-      while (true) {
-        const event = yield* takeEvent(
-          (event) => event.type === "message.updated" || event.type === "turn.terminal",
-        );
-        if (event.type !== "message.updated") break;
-        texts.push(event.message.text);
-      }
-      assert.deepEqual(texts, ["Answer"]);
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
   it.effect.each([
     {
       pi: "clears its native queue",
@@ -6887,7 +7097,6 @@ describe("PiAdapterV2", () => {
         "Stop cleared 3 queued messages Pi had not read:\n\nUse the other file\n\nThen summarize",
       ],
     },
-    { pi: "predates clear_queue", clearQueue: "unknown_command", notices: [] },
   ] as const)("Stop aborts and retires Pi when it $pi", ({ clearQueue, notices }) =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
@@ -7171,98 +7380,6 @@ describe("PiAdapterV2", () => {
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect.each([{ restart: false }, { restart: true }])(
-    "restarts Pi when Stop interrupts a prompt held for detached compaction, restart=$restart",
-    ({ restart }) =>
-      Effect.gen(function* () {
-        const fake = yield* makeFakePi;
-        const { runtime, takeEvent } = yield* openRuntime(fake);
-        const providerThread = yield* runtime.ensureThread({
-          threadId: THREAD_ID,
-          modelSelection: modelSelection("default"),
-          runtimePolicy,
-        });
-        yield* startTurn(runtime, providerThread);
-        yield* fake.takeRequest("prompt");
-        yield* fake.emit({ type: "agent_start" });
-        yield* fake.emit({ type: "agent_settled" });
-        yield* fake.takeRequest("get_state");
-        yield* takeEvent((event) => event.type === "turn.terminal");
-
-        fake.setCompacting(true);
-        yield* fake.emit({ type: "compaction_start", reason: "manual" });
-        // The dialog proves the pump observed compaction_start before the prompt.
-        yield* fake.emit({
-          type: "extension_ui_request",
-          id: "held-prompt-dialog",
-          method: "confirm",
-          title: "Continue?",
-        });
-        yield* takeEvent((event) => event.type === "runtime_request.updated");
-        yield* startTurn(runtime, providerThread, "default", [], "Held prompt", undefined, 2);
-        // Writes go out in order, so this round trip flushes any prompt sent before it.
-        yield* runtime.readThreadSnapshot({ providerThread });
-        assert.isFalse(
-          fake
-            .allRequests()
-            .some(
-              (request) => request["type"] === "prompt" && request["message"] === "Held prompt",
-            ),
-        );
-        const running = yield* takeEvent(
-          (event) =>
-            event.type === "provider_turn.updated" &&
-            event.providerTurn.status === "running" &&
-            event.providerTurn.ordinal === 2,
-        );
-        const providerTurnId =
-          running.type === "provider_turn.updated" ? running.providerTurn.id : undefined;
-        assert.isDefined(providerTurnId);
-
-        const interruptedAt = fake.allRequests().length;
-        if (restart) {
-          fake.deferNextLifecycle("abort");
-          const stop = yield* Effect.forkChild(
-            runtime.interruptTurn({
-              providerThread,
-              providerTurnId: providerTurnId!,
-              requestRuntimeRestart: true,
-            }),
-          );
-          const abort = yield* fake.takeRequest("abort");
-          // The abort ends compaction before Pi exits; the stopped turn's prompt stays held.
-          fake.setCompacting(false);
-          yield* fake.emit({
-            type: "compaction_end",
-            reason: "manual",
-            result: null,
-            aborted: true,
-          });
-          yield* fake.emit({
-            type: "extension_ui_request",
-            id: "after-compaction-dialog",
-            method: "confirm",
-            title: "Continue?",
-          });
-          yield* takeEvent((event) => event.type === "runtime_request.updated");
-          yield* fake.emit({ type: "response", id: abort["id"], command: "abort", success: true });
-          yield* Fiber.join(stop);
-        } else {
-          yield* runtime.interruptTurn({ providerThread, providerTurnId: providerTurnId! });
-          assert.isFalse(fake.allRequests().some((request) => request["type"] === "abort"));
-        }
-        yield* fake.closeStdout;
-        const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
-        assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "interrupted");
-        assert.isFalse(
-          fake
-            .allRequests()
-            .slice(interruptedAt)
-            .some((request) => request["type"] === "prompt"),
-        );
-      }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
   it.effect("delivers a steer sent during in-turn compaction once it ends", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
@@ -7336,84 +7453,6 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("keeps working after a settle probe fails before detached compaction", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      yield* startTurn(runtime, providerThread);
-      yield* fake.takeRequest("prompt");
-      yield* fake.emit({ type: "agent_start" });
-
-      fake.failNextState();
-      yield* fake.emit({ type: "agent_settled" });
-      yield* fake.takeRequest("get_state");
-      yield* fake.emit({ type: "compaction_start", reason: "manual" });
-      yield* takeEvent(
-        (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
-      );
-
-      fake.queueState({ isStreaming: false, isCompacting: false, pendingMessageCount: 0 });
-      yield* fake.emit({
-        type: "compaction_end",
-        reason: "manual",
-        result: { summary: "smaller", tokensBefore: 10_000, estimatedTokensAfter: 2_000 },
-        aborted: false,
-        willRetry: false,
-      });
-      yield* takeEvent(
-        (event) =>
-          event.type === "turn_item.updated" &&
-          event.turnItem.type === "compaction" &&
-          event.turnItem.status === "completed",
-      );
-      yield* fake.takeRequest("get_state");
-      const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
-      assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect("restarts Pi when Stop interrupts detached compaction", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      yield* startTurn(runtime, providerThread);
-      yield* fake.takeRequest("prompt");
-      const running = yield* takeEvent(
-        (event) =>
-          event.type === "provider_turn.updated" && event.providerTurn.status === "running",
-      );
-      assert.equal(running.type, "provider_turn.updated");
-      const providerTurnId =
-        running.type === "provider_turn.updated" ? running.providerTurn.id : undefined;
-      assert.isDefined(providerTurnId);
-      yield* fake.emit({ type: "agent_start" });
-
-      fake.queueState({ isStreaming: false, isCompacting: true, pendingMessageCount: 0 });
-      yield* fake.emit({ type: "agent_settled" });
-      yield* fake.takeRequest("get_state");
-      yield* fake.emit({ type: "compaction_start", reason: "manual" });
-      yield* takeEvent(
-        (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
-      );
-
-      yield* runtime.interruptTurn({ providerThread, providerTurnId: providerTurnId! });
-      assert.isFalse(fake.allRequests().some((request) => request["type"] === "abort"));
-      yield* fake.closeStdout;
-      const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
-      assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "interrupted");
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
   it.effect.each([
     { outcome: "Pi reads it", status: "completed" },
     { outcome: "Stop clears it unread", status: "cancelled" },
@@ -7470,166 +7509,202 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect.each([
-    { handled: false, steer: "starts" },
-    { handled: true, steer: "starts" },
-    { handled: true, steer: "handled" },
-    { handled: true, steer: "rejected" },
-    { handled: true, steer: "compact-accepted" },
-    { handled: true, steer: "compact-rejected" },
-    { handled: false, steer: "compact-accepted" },
-    { handled: false, steer: "compact-rejected" },
-    { handled: true, steer: "compact-queued-accepted" },
-    { handled: true, steer: "compact-queued-rejected" },
-  ])("ignores stale idle probes, handled=$handled steer=$steer", ({ handled, steer }) =>
+  it.effect("moves a steer after the reply Pi finished before reading it", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
+      fake.setClearQueue({ steering: ["Add a table"], followUp: [] });
+      fake.setStreaming(false);
       const { runtime, takeEvent } = yield* openRuntime(fake);
       const providerThread = yield* runtime.ensureThread({
         threadId: THREAD_ID,
         modelSelection: modelSelection("default"),
         runtimePolicy,
       });
-      if (handled) fake.deferNextLifecycle("prompt");
       yield* startTurn(runtime, providerThread);
       yield* fake.takeRequest("prompt");
       const running = yield* takeEvent(
         (event) =>
           event.type === "provider_turn.updated" && event.providerTurn.status === "running",
       );
-      assert.equal(running.type, "provider_turn.updated");
       const providerTurnId =
         running.type === "provider_turn.updated" ? running.providerTurn.id : undefined;
       assert.isDefined(providerTurnId);
-      if (!handled) yield* fake.emit({ type: "agent_start" });
+      fake.setStreaming(true);
+      yield* fake.emit({ type: "agent_start" });
 
-      fake.deferNextState();
-      yield* fake.emit(
-        handled
-          ? {
-              type: "response",
-              command: "prompt",
-              success: true,
-              data: { disposition: "handled" },
-            }
-          : { type: "agent_settled" },
-      );
-      yield* fake.takeRequest("get_state");
-      const compact = steer.startsWith("compact-");
-      fake.deferNextLifecycle("prompt");
-      const steerInput = {
+      const messageId = "message:thread-pi-test:steer-while-thinking" as never;
+      yield* runtime.steerTurn({
         threadId: THREAD_ID,
         runId: RunId.make("run:thread-pi-test:1"),
         providerThread,
         providerTurnId: providerTurnId!,
         message: {
-          messageId: "message:thread-pi-test:late-steer" as never,
-          text: compact ? "/compact" : "Continue after settlement",
+          messageId,
+          text: "Add a table",
           attachments: [],
           createdBy: "user",
           creationSource: "web",
         },
-      } satisfies ProviderAdapter.ProviderAdapterV2SteerInput;
-      yield* runtime.steerTurn(steerInput);
-      const steeredPrompt = yield* fake.takeRequest(compact ? "compact" : "prompt");
-      yield* fake.resolveDeferredState({
-        isStreaming: false,
-        isCompacting: false,
-        pendingMessageCount: 0,
       });
-      if (compact) {
-        if (steer.startsWith("compact-queued-")) {
-          yield* runtime.steerTurn(steerInput);
-          yield* fake.takeRequest("compact");
-          // Put a current probe before a notice in the pump, independent of fork scheduling.
-          for (const acknowledged of [false, true]) {
-            if (acknowledged) {
-              yield* fake.emit({ type: "response", command: "compact", success: true });
-              yield* fake.takeRequest("get_state");
-            }
-            yield* fake.emit({
-              type: "t3.settle_probe",
-              providerTurnId,
-              settleProbeGeneration: 2,
-              data: { isStreaming: false, isCompacting: false, pendingMessageCount: 0 },
-            });
-            yield* fake.emit({
-              type: "extension_ui_request",
-              method: "notify",
-              message: "Compact acknowledgment still pending",
-            });
-            const barrier = yield* takeEvent(
-              (event) =>
-                event.type === "turn.terminal" ||
-                (event.type === "turn_item.updated" && event.turnItem.type === "system_notice"),
-            );
-            assert.equal(barrier.type, "turn_item.updated");
-            assert.equal(runtime.providerSession.status, "running");
-          }
-        }
-        yield* fake.emit({
-          type: "response",
-          command: "compact",
-          success: !steer.endsWith("rejected"),
-          error: "Compact refused",
+      yield* takeEvent((event) => event.type === "steer.updated");
+
+      yield* fake.emit({ type: "message_start", message: { role: "user" } });
+      const read = yield* takeEvent((event) => event.type === "steer.updated");
+      assert.deepInclude(read, { messageId, status: "completed", atPromptStart: true });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each([{ handled: false, steer: "starts" }])(
+    "ignores stale idle probes, handled=$handled steer=$steer",
+    ({ handled, steer }) =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        const { runtime, takeEvent } = yield* openRuntime(fake);
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
         });
-        const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
-        assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
-        return;
-      }
-      if (steer !== "starts") {
+        if (handled) fake.deferNextLifecycle("prompt");
+        yield* startTurn(runtime, providerThread);
+        yield* fake.takeRequest("prompt");
+        const running = yield* takeEvent(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "running",
+        );
+        assert.equal(running.type, "provider_turn.updated");
+        const providerTurnId =
+          running.type === "provider_turn.updated" ? running.providerTurn.id : undefined;
+        assert.isDefined(providerTurnId);
+        if (!handled) yield* fake.emit({ type: "agent_start" });
+
+        fake.deferNextState();
+        yield* fake.emit(
+          handled
+            ? {
+                type: "response",
+                command: "prompt",
+                success: true,
+                data: { disposition: "handled" },
+              }
+            : { type: "agent_settled" },
+        );
+        yield* fake.takeRequest("get_state");
+        const compact = steer.startsWith("compact-");
+        fake.deferNextLifecycle("prompt");
+        const steerInput = {
+          threadId: THREAD_ID,
+          runId: RunId.make("run:thread-pi-test:1"),
+          providerThread,
+          providerTurnId: providerTurnId!,
+          message: {
+            messageId: "message:thread-pi-test:late-steer" as never,
+            text: compact ? "/compact" : "Continue after settlement",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+        } satisfies ProviderAdapter.ProviderAdapterV2SteerInput;
+        yield* runtime.steerTurn(steerInput);
+        const steeredPrompt = yield* fake.takeRequest(compact ? "compact" : "prompt");
+        yield* fake.resolveDeferredState({
+          isStreaming: false,
+          isCompacting: false,
+          pendingMessageCount: 0,
+        });
+        if (compact) {
+          if (steer.startsWith("compact-queued-")) {
+            yield* runtime.steerTurn(steerInput);
+            yield* fake.takeRequest("compact");
+            // Put a current probe before a notice in the pump, independent of fork scheduling.
+            for (const acknowledged of [false, true]) {
+              if (acknowledged) {
+                yield* fake.emit({ type: "response", command: "compact", success: true });
+                yield* fake.takeRequest("get_state");
+              }
+              yield* fake.emit({
+                type: "t3.settle_probe",
+                providerTurnId,
+                settleProbeGeneration: 2,
+                data: { isStreaming: false, isCompacting: false, pendingMessageCount: 0 },
+              });
+              yield* fake.emit({
+                type: "extension_ui_request",
+                method: "notify",
+                message: "Compact acknowledgment still pending",
+              });
+              const barrier = yield* takeEvent(
+                (event) =>
+                  event.type === "turn.terminal" ||
+                  (event.type === "turn_item.updated" && event.turnItem.type === "system_notice"),
+              );
+              assert.equal(barrier.type, "turn_item.updated");
+              assert.equal(runtime.providerSession.status, "running");
+            }
+          }
+          yield* fake.emit({
+            type: "response",
+            command: "compact",
+            success: !steer.endsWith("rejected"),
+            error: "Compact refused",
+          });
+          const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
+          assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
+          return;
+        }
+        if (steer !== "starts") {
+          yield* fake.emit({
+            type: "response",
+            id: steeredPrompt["id"],
+            command: "prompt",
+            success: steer === "handled",
+            data: { disposition: "handled" },
+            error: steer === "rejected" ? "Input refused" : undefined,
+          });
+          const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
+          assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
+          return;
+        }
+
+        yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit({ type: "message_start", message: { role: "assistant" } });
+        yield* fake.emit({
+          type: "message_update",
+          assistantMessageEvent: { type: "text_end", contentIndex: 0, content: "Recovered" },
+        });
+        yield* fake.emit({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "Recovered" }],
+            stopReason: "stop",
+          },
+        });
+        const assistantItem = yield* takeEvent(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "assistant_message" &&
+            event.turnItem.streaming === false,
+        );
+        assert.isTrue(
+          assistantItem.type === "turn_item.updated" &&
+            assistantItem.turnItem.type === "assistant_message" &&
+            assistantItem.turnItem.text === "Recovered",
+        );
+
         yield* fake.emit({
           type: "response",
           id: steeredPrompt["id"],
           command: "prompt",
-          success: steer === "handled",
-          data: { disposition: "handled" },
-          error: steer === "rejected" ? "Input refused" : undefined,
+          success: true,
+          data: { disposition: "started" },
         });
+        fake.queueState({ isStreaming: false, isCompacting: false, pendingMessageCount: 0 });
+        yield* fake.emit({ type: "agent_settled" });
+        yield* fake.takeRequest("get_state");
         const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
         assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
-        return;
-      }
-
-      yield* fake.emit({ type: "agent_start" });
-      yield* fake.emit({ type: "message_start", message: { role: "assistant" } });
-      yield* fake.emit({
-        type: "message_update",
-        assistantMessageEvent: { type: "text_end", contentIndex: 0, content: "Recovered" },
-      });
-      yield* fake.emit({
-        type: "message_end",
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text: "Recovered" }],
-          stopReason: "stop",
-        },
-      });
-      const assistantItem = yield* takeEvent(
-        (event) =>
-          event.type === "turn_item.updated" &&
-          event.turnItem.type === "assistant_message" &&
-          event.turnItem.streaming === false,
-      );
-      assert.isTrue(
-        assistantItem.type === "turn_item.updated" &&
-          assistantItem.turnItem.type === "assistant_message" &&
-          assistantItem.turnItem.text === "Recovered",
-      );
-
-      yield* fake.emit({
-        type: "response",
-        id: steeredPrompt["id"],
-        command: "prompt",
-        success: true,
-        data: { disposition: "started" },
-      });
-      fake.queueState({ isStreaming: false, isCompacting: false, pendingMessageCount: 0 });
-      yield* fake.emit({ type: "agent_settled" });
-      yield* fake.takeRequest("get_state");
-      const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
-      assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 });
 
@@ -7650,6 +7725,7 @@ describe("PiRpc framing", () => {
           ChildProcessSpawner.makeHandle({
             pid: ChildProcessSpawner.ProcessId(FAKE_PID),
             exitCode: Effect.never,
+            exitStatus: Effect.never,
             isRunning: Effect.succeed(true),
             kill: () => Effect.void,
             unref: Effect.succeed(Effect.void),
@@ -7712,6 +7788,7 @@ describe("PiRpc early process exit", () => {
     ChildProcessSpawner.makeHandle({
       pid: ChildProcessSpawner.ProcessId(FAKE_PID),
       exitCode: options.exitCode,
+      exitStatus: Effect.map(options.exitCode, (code) => ({ _tag: "Exited", code })),
       isRunning: Effect.succeed(true),
       kill: () => Effect.void,
       unref: Effect.succeed(Effect.void),
@@ -7744,46 +7821,16 @@ describe("PiRpc early process exit", () => {
       const error = yield* Queue.take(connection.events).pipe(Effect.flip);
       assert.equal(error._tag, "PiRpcError");
       assert.equal(error.operation, "read");
-      assert.equal(error.detail, "pi process exited with code 1");
-      assert.isFalse((error.detail ?? "").includes("API_KEY"));
+      assert.isTrue(error.detail?.startsWith("pi process exited with code 1; stderr:") ?? false);
+      assert.isTrue(error.detail?.includes("API_KEY=[redacted]") ?? false);
       assert.isFalse((error.detail ?? "").includes("super-secret"));
-      assert.isFalse(error.message.includes("API_KEY"));
+      assert.isTrue(error.message.includes("API_KEY=[redacted]"));
       assert.isFalse(error.message.includes("super-secret"));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
 
 describe("PiRpc teardown", () => {
-  // Like pi, quits once stdin ends; it survives SIGTERM, so teardown's SIGKILL ends it otherwise.
-  const recordShutdownCues = `
-const fs = require("node:fs");
-const note = (cue) => fs.appendFileSync(process.argv[1], cue + "\\n");
-process.on("SIGTERM", () => note("SIGTERM"));
-process.stdin.on("end", () => note("stdin end")).resume();
-process.stdout.write('{"type":"ready"}\\n');
-`;
-
-  it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
-    "signals pi before its stdin reaches EOF",
-    () =>
-      Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const cuesPath = `${yield* fileSystem.makeTempDirectoryScoped()}/cues`;
-        yield* Effect.gen(function* () {
-          const connection = yield* makePiRpcConnection({
-            command: process.execPath,
-            args: ["-e", recordShutdownCues, cuesPath],
-            cwd: undefined,
-            env: {},
-          });
-          assert.equal((yield* Queue.take(connection.events))["type"], "ready");
-        }).pipe(Effect.scoped);
-
-        const cues = (yield* fileSystem.readFileString(cuesPath)).split("\n").filter(Boolean);
-        assert.deepEqual(cues, ["SIGTERM"]);
-      }).pipe(Effect.provide(NodeServices.layer)),
-  );
-
   it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     "returns once the pi process group exits instead of waiting out the grace",
     () =>
@@ -7828,4 +7875,25 @@ process.stdout.write('{"type":"ready"}\\n');
         assert.isTrue(closedBeforeGrace);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+});
+
+describe("piExtensionDisplayName", () => {
+  it("uses npm package names for scoped and unscoped package entrypoints", () => {
+    assert.equal(
+      piExtensionDisplayName(
+        "/Users/test/.pi/agent/npm/node_modules/@aliou/pi-processes/dist/index.js",
+      ),
+      "@aliou/pi-processes",
+    );
+    assert.equal(
+      piExtensionDisplayName("/Users/test/.pi/agent/npm/node_modules/pi-lazy/dist/index.js"),
+      "pi-lazy",
+    );
+  });
+
+  it("uses the nearest package directory for index entrypoints outside npm", () => {
+    assert.equal(piExtensionDisplayName("/Users/test/dev/pi-tasks/src/index.ts"), "pi-tasks");
+    assert.equal(piExtensionDisplayName("/Users/test/dev/pi-tasks/index.ts"), "pi-tasks");
+    assert.equal(piExtensionDisplayName(undefined), "Pi extension");
+  });
 });

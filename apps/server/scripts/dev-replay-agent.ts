@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers
 /**
  * A free ACP agent for dev servers. It plays recorded ACP transcripts with simulated
  * streaming, so the real adapter, orchestration, and UI run without a paid model.
@@ -44,6 +44,12 @@ const FIXTURES = "../src/orchestration-v2/testkit/fixtures";
 // Use acpRegistry transcripts: vendor transcripts carry state in frames this agent drops.
 export const SCENARIOS = [
   { id: "showcase", name: "Showcase", file: "./dev-replay/showcase_transcript.ndjson" },
+  { id: "show-ui-playground", name: "Card playground" },
+  { id: "show-ui-ranking", name: "Rank priorities" },
+  { id: "show-ui-workspace", name: "Edit release announcement" },
+  { id: "show-ui-plan", name: "Live plan request" },
+  { id: "show-ui-checklist", name: "Live checklist request" },
+  { id: "plan-card", name: "Plan comparison", file: "./dev-replay/plan_card_transcript.ndjson" },
   {
     id: "todo-list",
     name: "Plan and reads",
@@ -150,7 +156,7 @@ function materialize(
   value: unknown,
   live: { readonly sessionId: string; readonly workspace: string; readonly turnKey: string },
 ): unknown {
-  if (typeof value === "string") return value.replaceAll("<workspace>", live.workspace);
+  if (typeof value === "string") return value.replaceAll("<workspace>", () => live.workspace);
   if (Array.isArray(value)) return value.map((entry) => materialize(entry, live));
   if (typeof value !== "object" || value === null) return value;
   return Object.fromEntries(
@@ -185,6 +191,7 @@ function runAgent(): void {
     const cached = turnsByScenario.get(scenarioId);
     if (cached !== undefined) return cached;
     const scenario = SCENARIOS.find((candidate) => candidate.id === scenarioId) ?? SCENARIOS[0];
+    if (!("file" in scenario)) throw new Error(`No transcript for ${scenarioId}`);
     const turns = parseReplayTurns(
       NodeFS.readFileSync(new URL(scenario.file, import.meta.url), "utf8"),
     );
@@ -194,7 +201,13 @@ function runAgent(): void {
 
   const sessions = new Map<
     string,
-    { cwd: string; model: string; promptCount: number; cancel: (() => void) | undefined }
+    {
+      mcpServers: unknown;
+      cwd: string;
+      model: string;
+      promptCount: number;
+      cancel: (() => void) | undefined;
+    }
   >();
   const pendingAgentRequests = new Map<string, (result: unknown) => void>();
   let nextAgentRequestId = 1;
@@ -299,7 +312,13 @@ function runAgent(): void {
         const sessionId =
           message.method === "session/load" ? String(params.sessionId) : NodeCrypto.randomUUID();
         const cwd = typeof params.cwd === "string" ? params.cwd : process.cwd();
-        sessions.set(sessionId, { cwd, model: SCENARIOS[0].id, promptCount: 0, cancel: undefined });
+        sessions.set(sessionId, {
+          mcpServers: params.mcpServers,
+          cwd,
+          model: SCENARIOS[0].id,
+          promptCount: 0,
+          cancel: undefined,
+        });
         return {
           ...(message.method === "session/new" ? { sessionId } : {}),
           models: {
@@ -328,6 +347,98 @@ function runAgent(): void {
         const sessionId = String(params.sessionId);
         const session = sessions.get(sessionId);
         if (session === undefined) throw new Error(`Unknown session ${sessionId}`);
+        // A receipt is emitted only at the receiving ACP boundary, never by a card click.
+        if (
+          session.model === "plan-card" &&
+          Array.isArray(params.prompt) &&
+          params.prompt.some(
+            (block) =>
+              block?.type === "text" &&
+              typeof block.text === "string" &&
+              /(?:^|\n)Plan choice: /.test(block.text),
+          )
+        ) {
+          send({
+            method: "session/update",
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "Replay received the plan choice." },
+              },
+            },
+          });
+          return { stopReason: "end_turn" };
+        }
+        if (session.model.startsWith("show-ui-")) {
+          const controller = new AbortController();
+          session.cancel = () => controller.abort();
+          const say = (text: string) =>
+            send({
+              method: "session/update",
+              params: {
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: NodeCrypto.randomUUID(),
+                  content: { type: "text", text },
+                },
+              },
+            });
+          try {
+            const { askShowUi } = await import("./dev-replay/show-ui.ts");
+            const { playgroundView, cardKinds } = await import("./dev-replay/card-playground.ts");
+            const texts: string[] = Array.isArray(params.prompt)
+              ? params.prompt.flatMap((block) =>
+                  block?.type === "text" && typeof block.text === "string" ? [block.text] : [],
+                )
+              : [];
+            // Runtime metadata can follow the wrapped user request.
+            const prompt =
+              texts
+                .findLast((text) => text.includes("<user_request>"))
+                ?.match(/<user_request>([\s\S]*?)<\/user_request>/)?.[1] ??
+              texts.at(-1) ??
+              "";
+            if (prompt.includes("The user requested a follow-up on this card.")) {
+              say("Replay received the card follow-up.");
+              return { stopReason: "end_turn" };
+            }
+            if (
+              session.model === "show-ui-playground" &&
+              /^(?:Replay: show-ui-playground|all)$/i.test(prompt.trim())
+            ) {
+              const cards = cardKinds.flatMap((kind) => playgroundView(`${kind} workspace`) ?? []);
+              await askShowUi(cards, session.mcpServers, controller.signal);
+              return { stopReason: controller.signal.aborted ? "cancelled" : "end_turn" };
+            }
+            const kind =
+              session.model === "show-ui-playground"
+                ? playgroundView(prompt)
+                : session.model === "show-ui-plan"
+                  ? "plan"
+                  : session.model === "show-ui-ranking"
+                    ? "ranking"
+                    : session.model === "show-ui-workspace"
+                      ? "workspace"
+                      : "checklist";
+            if (!kind) {
+              say(
+                "Choose a card by name: " +
+                  cardKinds.join(", ") +
+                  ". Send all for every workspace. Add question, workspace, or display to set its mode. For example: form question. For gallery, add image:ID for each image attachment in this thread.",
+              );
+              return { stopReason: "end_turn" };
+            }
+            const outcome = await askShowUi(kind, session.mcpServers, controller.signal);
+            if (!controller.signal.aborted) say(`Replay received show_ui: ${outcome}`);
+          } catch (error) {
+            if (!controller.signal.aborted) throw error;
+          } finally {
+            session.cancel = undefined;
+          }
+          return { stopReason: controller.signal.aborted ? "cancelled" : "end_turn" };
+        }
         const turns = loadTurns(session.model);
         const turn = turns[session.promptCount % Math.max(turns.length, 1)];
         session.promptCount += 1;

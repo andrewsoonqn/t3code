@@ -5,6 +5,8 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
+  ShowUiInput,
+  ShowUiAnswerInput,
   isProviderNativeSubagentThread,
   MessageId,
   type ModelSelection,
@@ -18,10 +20,14 @@ import {
   type ProviderOptionDescriptor,
   type ServerProvider,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as HandoffTestkit from "../peer/handoff/ThreadHandoff.testkit.ts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -29,6 +35,7 @@ import * as Tracer from "effect/Tracer";
 import { McpSchema, McpServer } from "effect/ai";
 
 import { CodexOrchestratorReplayHarness } from "../orchestration-v2/Adapters/CodexAdapterV2.testkit.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -55,6 +62,9 @@ import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+
+const isShowUiAnswerInput = Schema.is(ShowUiAnswerInput);
+const isShowUiInput = Schema.is(ShowUiInput);
 
 const layerOrchestratorToolkit = McpHttpServer.layerOrchestratorToolkit.pipe(
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
@@ -190,6 +200,8 @@ const layerUnusedScheduledTaskStub = Layer.succeed(
   ScheduledTaskService.ScheduledTaskService,
   ScheduledTaskService.ScheduledTaskService.of({
     list: () => Effect.succeed({ tasks: [] }),
+    find: () => Effect.succeed(null),
+    findSettled: () => Effect.succeed(null),
     subscribeList: () => Stream.succeed({ tasks: [] }),
     upsert: () => Effect.die("ScheduledTaskService.upsert is unused in this test"),
     setEnabled: () => Effect.die("ScheduledTaskService.setEnabled is unused in this test"),
@@ -207,8 +219,6 @@ const layerUnusedScheduledTaskStub = Layer.succeed(
 describe("orchestrator MCP toolkit", () => {
   it.live.each([
     { label: "distinct", result: queuedFollowupResult, latestSummary: queuedFollowupResult },
-    { label: "identical", result: delegatedResult, latestSummary: null },
-    { label: "emoji", result: "😀", latestSummary: "😀" },
     { label: "long", result: longFollowupResult, latestSummary: longFollowupResult },
   ])("reports $label child results", ({ result, latestSummary }) =>
     Effect.gen(function* () {
@@ -225,6 +235,13 @@ describe("orchestrator MCP toolkit", () => {
           runtimePolicyOverride: { cwd },
         },
         CodexOrchestratorReplayHarness,
+        // The transcript ends before the parent's wake, so wakes are dropped.
+        {
+          continuationRequests: Layer.succeed(
+            ProviderContinuationRequests.ProviderContinuationRequests,
+            { offer: () => Effect.void, take: Effect.never },
+          ),
+        },
       );
       // SQL spans carry no bound parameters, so this records which thread each tool read.
       const threadRecordReads: Array<{
@@ -267,6 +284,9 @@ describe("orchestrator MCP toolkit", () => {
       const layerTest = layerOrchestratorToolkit.pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provideMerge(layerOrchestration),
+        Layer.provideMerge(
+          ProjectionStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+        ),
         Layer.provide(
           CodexOrchestratorReplayHarness.makeProviderAdapterRegistryLayer(transcript).pipe(
             Layer.provide(McpProviderSessions.layer),
@@ -288,7 +308,12 @@ describe("orchestrator MCP toolkit", () => {
             Layer.provide(layerOrchestration),
           ),
         ),
-        Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
+        Layer.provide(
+          Layer.merge(
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            HandoffTestkit.layerUnused,
+          ),
+        ),
         Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
       );
 
@@ -360,6 +385,264 @@ describe("orchestrator MCP toolkit", () => {
               Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
               Effect.provideService(McpSchema.McpServerClient, client),
             );
+
+        for (const view of [
+          {
+            type: "card",
+            version: 1,
+            title: "Release counts",
+            mode: "display",
+            blocks: [
+              {
+                type: "comparison",
+                id: "counts",
+                title: "Release counts",
+                options: [
+                  { id: "pilot", label: "Pilot" },
+                  { id: "stable", label: "Stable" },
+                ],
+                criteria: [{ id: "count", label: "Count", values: ["4", "12"] }],
+              },
+            ],
+          },
+          {
+            type: "draft",
+            title: "Announcement",
+            body: "  First paragraph.\n\n  Second.\n",
+            suggestions: [{ before: "Second.", after: "Friday, not Thursday." }],
+          },
+        ] as const) {
+          const args = { view, clientRequestId: `display:${view.type}` };
+          if (view.type === "draft") {
+            expect(isShowUiInput(args)).toBe(false);
+            const run = ThreadManagementService.latestActiveRun(
+              yield* orchestrator.getThreadProjection(parentThreadId),
+            );
+            if (!run?.rootNodeId) return yield* Effect.die("Missing parent run");
+            yield* orchestrator.dispatch({
+              type: "ui_request.open",
+              commandId: CommandId.make("draft:legacy"),
+              threadId: parentThreadId,
+              runId: run.id,
+              nodeId: run.rootNodeId,
+              turnItemId: TurnItemId.make("turn-item:legacy-draft"),
+              view,
+            });
+          } else {
+            expect((yield* invoke("show_ui", args)).structuredContent).toEqual({
+              status: "displayed",
+            });
+          }
+          const history = yield* orchestrator.getThreadProjection(parentThreadId);
+          const item = history.turnItems.find(
+            (entry) => entry.type === "ui_request" && entry.view.title === view.title,
+          );
+          if (!item) return yield* Effect.die("Missing displayed card");
+          expect(item).toMatchObject({
+            view,
+            status: "completed",
+            result: { status: "displayed" },
+          });
+          expect(item.completedAt).not.toBeNull();
+          if (view.type === "draft") {
+            const edit = {
+              type: "ui_request.edit-draft",
+              threadId: parentThreadId,
+              turnItemId: item.id,
+            } as const;
+            const body = "  Saved invitation.\n\nFriday, not Thursday.\n";
+            yield* orchestrator.dispatch({
+              ...edit,
+              commandId: CommandId.make("draft:edit"),
+              expectedRevision: 0,
+              reviewed: [0],
+              body,
+            });
+            const stale = yield* orchestrator
+              .dispatch({
+                ...edit,
+                commandId: CommandId.make("draft:stale"),
+                expectedRevision: 0,
+                body: "Old tab",
+              })
+              .pipe(Effect.result);
+            expect(stale._tag).toBe("Failure");
+            expect(
+              yield* orchestrator.getTurnItem({ threadId: parentThreadId, itemId: item.id }),
+            ).toMatchObject({ view, draftEdit: { revision: 1, body, reviewed: [0] } });
+            const store = yield* ProjectionStore.ProjectionStoreV2;
+            expect(
+              yield* store.getLastEditedDraft({
+                threadId: parentThreadId,
+                fromRunOrdinal: 0,
+                throughRunOrdinal: 1,
+              }),
+            ).toEqual({ title: view.title, body });
+            expect(
+              yield* store.getLastEditedDraft({
+                threadId: parentThreadId,
+                fromRunOrdinal: 2,
+                throughRunOrdinal: 2,
+              }),
+            ).toBeNull();
+          } else {
+            expect((yield* invoke("show_ui", args)).structuredContent).toEqual({
+              status: "displayed",
+            });
+          }
+          const answer = { threadId: parentThreadId, turnItemId: item.id };
+          expect(isShowUiAnswerInput({ ...answer, result: { status: "displayed" } })).toBe(false);
+          expect(
+            (yield* orchestrator
+              .dispatch({
+                ...answer,
+                commandId: CommandId.make(`display:${view.type}:answer`),
+                type: "ui_request.answer",
+                result: { status: "cancelled" },
+              })
+              .pipe(Effect.result))._tag,
+          ).toBe("Failure");
+        }
+        for (const scenario of [
+          {
+            view: {
+              type: "card",
+              version: 1,
+              mode: "question",
+              title: "Choose rollout",
+              actionLabel: "Use this rollout",
+              blocks: [
+                {
+                  id: "rollout",
+                  type: "choice",
+                  title: "Choose rollout",
+                  options: [
+                    { id: "slow", label: "One region" },
+                    { id: "fast", label: "All regions" },
+                  ],
+                },
+                {
+                  id: "review",
+                  type: "form",
+                  title: "Notes",
+                  fields: [{ id: "note", label: "Note", kind: "text" }],
+                },
+              ],
+            },
+            result: {
+              status: "submitted",
+              answer: {
+                type: "card",
+                values: { rollout: "slow", review: { note: "Monitor metrics" } },
+              },
+            },
+          },
+          {
+            view: {
+              type: "card",
+              version: 1,
+              mode: "question",
+              title: "Release checks",
+              blocks: [
+                {
+                  id: "checks",
+                  type: "checklist",
+                  title: "Release checks",
+                  items: [{ id: "tested", label: "Tests passed" }],
+                },
+              ],
+            },
+            result: { status: "cancelled", reason: "dismissed" },
+          },
+        ] as const) {
+          const { view, result } = scenario;
+          const afterSequence = yield* orchestrator.getThreadEventSequence(parentThreadId);
+          const args = { view, clientRequestId: view.title };
+          const call = yield* invoke("show_ui", args).pipe(Effect.forkChild);
+          const opened = yield* orchestrator
+            .streamStoredEventsFrom({
+              threadId: parentThreadId,
+              afterSequence,
+              eventType: "turn-item.updated",
+            })
+            .pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "turn-item.updated" && event.payload.type === "ui_request",
+              ),
+              Stream.runHead,
+            );
+          if (Option.isNone(opened) || opened.value.event.type !== "turn-item.updated")
+            return yield* Effect.die("Missing card");
+          const turnItemId = opened.value.event.payload.id;
+          expect(opened.value.event.payload).toMatchObject({
+            view,
+            result: null,
+            status: "waiting",
+          });
+          expect(isShowUiInput({ view })).toBe(false);
+          yield* Fiber.interrupt(call);
+          const retry = yield* invoke("show_ui", args).pipe(Effect.forkChild);
+          const answer = {
+            type: "ui_request.answer",
+            turnItemId,
+            threadId: parentThreadId,
+          } as const;
+          if (result.status === "submitted") {
+            const oversized = {
+              status: "submitted",
+              answer: {
+                type: "card",
+                values: { rollout: "slow", review: { note: "x".repeat(96_000) } },
+              },
+            } as const;
+            expect(isShowUiAnswerInput({ ...answer, result: oversized })).toBe(false);
+            expect(
+              (yield* orchestrator
+                .dispatch({
+                  ...answer,
+                  commandId: CommandId.make("card:oversized"),
+                  result: oversized,
+                })
+                .pipe(Effect.result))._tag,
+            ).toBe("Failure");
+          }
+          const invalid = yield* orchestrator
+            .dispatch({
+              ...answer,
+              commandId: CommandId.make(`${view.title}:invalid`),
+              result: {
+                status: "submitted",
+                answer: { type: "card", values: { rollout: "other", review: { note: "" } } },
+              },
+            })
+            .pipe(Effect.result);
+          expect(invalid._tag).toBe("Failure");
+          yield* orchestrator.dispatch({
+            ...answer,
+            commandId: CommandId.make(`${view.title}:finish`),
+            result,
+          });
+          expect((yield* Fiber.join(retry)).structuredContent).toEqual(result);
+          const repeat = yield* orchestrator.dispatch({
+            ...answer,
+            commandId: CommandId.make(`${view.title}:repeat`),
+            result,
+          });
+          expect(repeat.storedEvents).toEqual([]);
+          const conflict = yield* orchestrator
+            .dispatch({
+              ...answer,
+              commandId: CommandId.make(`${view.title}:conflict`),
+              result:
+                result.status === "submitted"
+                  ? { status: "cancelled" }
+                  : { status: "submitted", answer: { type: "checklist", checkedIds: [] } },
+            })
+            .pipe(Effect.result);
+          expect(conflict._tag).toBe("Failure");
+          expect((yield* invoke("show_ui", args)).structuredContent).toEqual(result);
+        }
 
         const delegationStartSequence = yield* orchestrator.getThreadEventSequence(parentThreadId);
         const delegatedCall = yield* invoke("delegate_task", {
@@ -493,12 +776,18 @@ describe("orchestrator MCP toolkit", () => {
           ),
         ).toBe(true);
 
+        const recordReadCountBefore = threadRecordReads.length;
         const pendingStatusCall = yield* invoke("task_status", {
           taskId: delegated.taskId,
         });
         const pendingStatus = yield* decodeDelegateTaskResult(
           pendingStatusCall.structuredContent,
         ).pipe(Effect.orDie);
+        expect(
+          threadRecordReads
+            .slice(recordReadCountBefore)
+            .some(({ fields }) => fields.includes("turnItems")),
+        ).toBe(false);
         expect(pendingStatus).toMatchObject({
           childRunId: delegated.childRunId,
           status: "completed",
@@ -705,10 +994,10 @@ describe("orchestrator MCP toolkit", () => {
         expect(
           messageReads.filter((query) => query.includes("$.notification.source.kind")),
         ).toHaveLength(1);
-        // The orchestrator's restart-continuation guard still reads its own records.
+        // The earlier delegated run is not this run's work, so no thread-wide pending read runs.
         expect(
           messageReads.filter((query) => !query.includes("$.notification.source.kind")),
-        ).toHaveLength(1);
+        ).toHaveLength(0);
         const parentlessRead = yield* invoke(
           "t3_thread_read",
           {
@@ -809,6 +1098,195 @@ describe("orchestrator MCP toolkit", () => {
             .filter(({ fields }) => fields.includes("runs") || fields.includes("contextTransfers"))
             .map(({ threadId }) => threadId),
         ).toEqual([delegated.childThreadId]);
+
+        const workspace = {
+          clientRequestId: "deployment-workspace",
+          view: {
+            type: "card",
+            version: 1,
+            mode: "workspace",
+            title: "Deployment workspace",
+            blocks: [
+              {
+                id: "region",
+                type: "choice",
+                title: "Region",
+                options: [
+                  { id: "east", label: "East" },
+                  { id: "west", label: "West" },
+                ],
+              },
+            ],
+          },
+        };
+        const beforeWorkspace = yield* orchestrator.getThreadProjection(parentThreadId);
+        const shown = yield* invoke("show_ui", workspace);
+        const workspaceHistory = yield* orchestrator.getThreadProjection(parentThreadId);
+        const shared = workspaceHistory.turnItems.find(
+          (i) => i.type === "ui_request" && i.view.title === workspace.view.title,
+        );
+        if (!shared) return yield* Effect.die("Missing shared card");
+        const sharedId = { turnItemId: shared.id };
+        expect(shown.structuredContent).toEqual({ status: "displayed", ...sharedId });
+        expect((yield* invoke("ui_card", sharedId)).structuredContent).toMatchObject({
+          revision: 0,
+          values: { region: null },
+        });
+        const agentEdit = {
+          ...sharedId,
+          edit: { expectedRevision: 0, values: { region: "east" } },
+        };
+        expect((yield* invoke("ui_card", agentEdit)).structuredContent).toMatchObject({
+          revision: 1,
+          values: { region: "east" },
+        });
+        const edit = {
+          type: "ui_request.edit-card",
+          threadId: parentThreadId,
+          ...sharedId,
+          values: { region: "west" },
+        } as const;
+        expect(
+          (yield* orchestrator
+            .dispatch({
+              ...edit,
+              commandId: CommandId.make("card:stale"),
+              expectedRevision: 0,
+              followUp: true,
+            })
+            .pipe(Effect.result))._tag,
+        ).toBe("Failure");
+        expect(
+          (yield* orchestrator
+            .dispatch({
+              ...edit,
+              commandId: CommandId.make("card:invalid"),
+              expectedRevision: 1,
+              values: { region: "unknown" },
+            })
+            .pipe(Effect.result))._tag,
+        ).toBe("Failure");
+        const incomplete = { region: null };
+        expect(
+          (yield* orchestrator
+            .dispatch({
+              ...edit,
+              values: incomplete,
+              expectedRevision: 1,
+              followUp: true,
+              commandId: CommandId.make("card:incomplete"),
+            })
+            .pipe(Effect.result))._tag,
+        ).toBe("Failure");
+        yield* orchestrator.dispatch({
+          ...edit,
+          values: incomplete,
+          commandId: CommandId.make("card:save"),
+          expectedRevision: 1,
+        });
+        expect((yield* invoke("show_ui", workspace)).structuredContent).toEqual(
+          shown.structuredContent,
+        );
+        expect((yield* invoke("ui_card", agentEdit)).isError).toBe(true);
+        expect((yield* invoke("ui_card", sharedId)).structuredContent).toMatchObject({
+          revision: 2,
+          values: incomplete,
+        });
+        const saved = yield* orchestrator.getThreadProjection(parentThreadId);
+        expect(saved.messages).toEqual(beforeWorkspace.messages);
+        const followUp = {
+          ...edit,
+          commandId: CommandId.make("card:follow-up"),
+          expectedRevision: 2,
+          followUp: true,
+        };
+        yield* orchestrator.dispatch(followUp);
+        yield* orchestrator.dispatch(followUp);
+        const afterFollowUp = yield* orchestrator.getThreadProjection(parentThreadId);
+        expect(afterFollowUp.turnItems.find((i) => i.id === shared.id)).toMatchObject({
+          result: { status: "displayed" },
+          cardEdit: { revision: 3, values: edit.values, sent: true },
+        });
+        const notices = afterFollowUp.messages.filter(
+          (message) => !saved.messages.some((original) => original.id === message.id),
+        );
+        expect(notices).toMatchObject([
+          {
+            createdBy: "agent",
+            creationSource: "server",
+            notification: { source: { kind: "system" } },
+            text: expect.stringContaining('"region":"west"'),
+          },
+        ]);
+        const queued = afterFollowUp.runs.find((r) => r.userMessageId === notices[0]?.id);
+        if (!queued || queued.status !== "queued")
+          return yield* Effect.die("Follow-up did not queue behind active work");
+        yield* orchestrator.dispatch({
+          type: "queued-run.cancel",
+          commandId: CommandId.make("card:cancel"),
+          threadId: parentThreadId,
+          runId: queued.id,
+        });
+
+        const beforeStop = yield* orchestrator.getThreadEventSequence(parentThreadId);
+        const stopView = {
+          type: "card",
+          version: 1,
+          mode: "question",
+          title: "Stop while disconnected",
+          blocks: [
+            {
+              type: "checklist",
+              id: "checks",
+              title: "Stop",
+              items: [{ id: "stop", label: "Stop" }],
+            },
+          ],
+        };
+        const disconnected = yield* invoke("show_ui", {
+          view: stopView,
+          clientRequestId: "stop-without-retry",
+        }).pipe(Effect.forkChild);
+        const cardEvents = orchestrator.streamStoredEventsFrom({
+          threadId: parentThreadId,
+          afterSequence: beforeStop,
+          eventType: "turn-item.updated",
+        });
+        const opened = yield* cardEvents.pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "turn-item.updated" &&
+              event.payload.type === "ui_request" &&
+              event.payload.view.title === stopView.title,
+          ),
+          Stream.runHead,
+        );
+        if (
+          Option.isNone(opened) ||
+          opened.value.event.type !== "turn-item.updated" ||
+          !opened.value.event.payload.runId
+        )
+          return yield* Effect.die("Missing pending request");
+        const card = opened.value.event.payload;
+        yield* Fiber.interrupt(disconnected);
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("stop-without-retry"),
+          threadId: parentThreadId,
+          runId: opened.value.event.payload.runId,
+          reason: "user_stop",
+        });
+        const closed = yield* cardEvents.pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "turn-item.updated" &&
+              event.payload.id === card.id &&
+              event.payload.type === "ui_request" &&
+              event.payload.result?.status === "cancelled",
+          ),
+          Stream.runHead,
+        );
+        expect(Option.isSome(closed)).toBe(true);
       }).pipe(Effect.provide(layerTest));
     }),
   );

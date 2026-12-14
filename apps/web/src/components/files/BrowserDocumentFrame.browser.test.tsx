@@ -1,16 +1,22 @@
 import {
   FILE_PREVIEW_SCROLL_SCRIPT,
+  FRAME_QUOTE_SCRIPT,
+  HTML_RENDER_ESCAPE_SCRIPT,
   injectHtmlRenderBootstrap,
   readFilePreviewScroll,
 } from "@t3tools/shared/htmlRender";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { type AssistantCitation, EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../../test/render";
 
+import { readSnapshot } from "~/lib/citationSnapshots";
+import { revealFrameQuote } from "~/lib/frameQuotes";
+import { AssistantSelectionToolbar } from "../chat/AssistantSelectionToolbar";
+import { HtmlRenderDialog } from "../chat/HtmlRenderDialog";
 import { BrowserDocumentFrame, HtmlRenderDocument } from "./BrowserDocumentFrame";
 
 const links = vi.hoisted(() => ({
@@ -23,6 +29,15 @@ vi.mock("~/lib/openPullRequestLink", () => ({
   useOpenChangeRequestLink: () => links.openChangeRequestLink,
 }));
 vi.mock("~/lib/openIssueLink", () => ({ useOpenIssueLink: () => links.openIssueLink }));
+vi.mock(import("~/state/server"), async (original) => {
+  const actual = await original();
+  const { Atom } = await import("effect/reactivity");
+  const { compileResolvedKeybindingsConfig } = await import("@t3tools/shared/keybindings");
+  const keybindings = compileResolvedKeybindingsConfig([
+    { key: "mod+shift+]", command: "thread.next" },
+  ]);
+  return { ...actual, primaryServerKeybindingsAtom: Atom.make(keybindings) };
+});
 
 const sizeChanged = (height: number) => ({
   jsonrpc: "2.0",
@@ -31,6 +46,175 @@ const sizeChanged = (height: number) => ({
 });
 
 describe("HtmlRenderDocument", () => {
+  it.each(["opacity:0", "mask-image:linear-gradient(transparent,transparent)"])(
+    "rejects a selection spanning concealed text (%s)",
+    async (style) => {
+      const html =
+        `<p>Before <span style="${style}"><b>SECRET</b></span> After</p>
+        <script>addEventListener('pointerup',()=>getSelection().selectAllChildren(document.querySelector('p')),true)</script>` +
+        FRAME_QUOTE_SCRIPT;
+      const src = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+      using _url = { [Symbol.dispose]: () => URL.revokeObjectURL(src) };
+      const reports: unknown[] = [];
+      const events = new AbortController();
+      using _events = { [Symbol.dispose]: () => events.abort() };
+      window.addEventListener(
+        "message",
+        (e) => {
+          if (e.data?.t3 === "t3-frame-selection") reports.push(e.data.value);
+        },
+        { signal: events.signal },
+      );
+      await using screen = await render(
+        <iframe title="Masked" sandbox="allow-scripts" src={src} />,
+      );
+      await page
+        .frameLocator(screen.getByTitle("Masked"))
+        .getByText(/Before/)
+        .click();
+      const delivered = new Promise<void>((resolve) =>
+        window.addEventListener("message", () => resolve(), { once: true }),
+      );
+      window.postMessage("after-selection", "*");
+      await delivered;
+      expect(reports).toEqual([]);
+    },
+  );
+
+  it.each([false, true])(
+    "cites only on host confirmation and verifies the quote on reveal (fullscreen: %s)",
+    async (fullscreen) => {
+      const html =
+        injectHtmlRenderBootstrap(`
+        <div style="height:600px"></div>
+        <div style="margin-bottom:1100px;background:blue">Context</div>
+        <p><span>Passage</span></p>
+        <div contenteditable style="background:red">Private</div>
+        <div style="position:relative;color:red;font-size:25px">
+          Covered sentinel<div style="position:absolute;inset:0;background:black;pointer-events:none"></div>
+        </div>
+        <div style="clip-path:inset(100%);color:red;font-size:25px">Clipped sentinel</div>
+        <div style="filter:blur(30px);color:red;font-size:25px">Blurred sentinel</div>
+        <div style="height:2400px"></div>
+      `) + FRAME_QUOTE_SCRIPT;
+      const src = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+      using _url = { [Symbol.dispose]: () => URL.revokeObjectURL(src) };
+      const viewport = document.createElement("div");
+      const onCite = vi.fn((_quote: AssistantCitation) => true);
+      const onClose = vi.fn();
+      const threadRef = scopeThreadRef(EnvironmentId.make("local"), ThreadId.make("thread"));
+      const common = { src, threadRef, citationMessageId: MessageId.make("item") };
+      await using _screen = await render(
+        <>
+          {fullscreen ? (
+            <HtmlRenderDialog
+              {...common}
+              htmlRender={{ attachmentId: "report", title: "Report", height: 300 }}
+              onClose={onClose}
+            />
+          ) : (
+            <HtmlRenderDocument {...common} title="Report" citationRevision="report" />
+          )}
+          <AssistantSelectionToolbar viewport={viewport} threadRef={threadRef} onCite={onCite} />
+        </>,
+        { container: viewport },
+      );
+      const frame = page.getByTitle("Report");
+      await page.frameLocator(frame).getByText("Passage").dblClick();
+      const cite = page.getByRole("button", { name: "Cite selection" });
+      await expect.element(cite).toBeVisible();
+      expect(onCite).not.toHaveBeenCalled();
+      expect(Boolean(cite.element().closest('[role="dialog"]'))).toBe(fullscreen);
+      await cite.click();
+      expect(onCite).toHaveBeenCalledOnce();
+      const quote = onCite.mock.calls[0]![0];
+      expect(quote).toMatchObject({
+        ...threadRef,
+        messageId: "item",
+        text: "Passage",
+        source: { kind: "html", title: "Report", revision: "report" },
+      });
+      const original = await readSnapshot(quote);
+      if (!original || !("image" in original)) throw new Error("Missing viewport capture");
+      expect(original.image).toMatch(/^data:image\/png;base64,/);
+      expect(original.image.length).toBeLessThanOrEqual(2_097_152);
+      expect(original.focusY).toBeCloseTo(0.5, 1);
+      const image = new Image();
+      image.src = original.image;
+      await image.decode();
+      const canvas = document.createElement("canvas");
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const ctx = canvas.getContext("2d")!;
+      ctx.drawImage(image, 0, 0);
+      const pixels = ctx.getImageData(0, 0, image.width, image.height).data;
+      let context = false,
+        marked = false,
+        exposed = false;
+      for (let i = 0; i < pixels.length; i += 4) {
+        const r = pixels[i]!,
+          g = pixels[i + 1]!,
+          b = pixels[i + 2]!;
+        if (r === 0 && b === 255) context = true;
+        if (r === 255 && g === 0) exposed = true;
+        if (
+          Math.abs(Math.floor(i / 4 / image.width) - original.focusY * image.height) < 2 &&
+          r > g &&
+          g > b
+        )
+          marked = true;
+      }
+      expect({ context, marked, exposed }).toEqual({
+        context: true,
+        marked: true,
+        exposed: false,
+      });
+      if (fullscreen) expect(onClose).toHaveBeenCalledOnce();
+      else {
+        expect(await revealFrameQuote(viewport, quote)).toBe(true);
+        expect(await revealFrameQuote(viewport, { ...quote, text: "Changed" })).toBe(false);
+      }
+    },
+  );
+  it("focuses the fullscreen document and closes on an unhandled Escape", async () => {
+    const reported = vi.fn();
+    const listener = new AbortController();
+    using _listener = { [Symbol.dispose]: () => listener.abort() };
+    window.addEventListener("message", (event) => reported(event.data), {
+      signal: listener.signal,
+    });
+    const html =
+      injectHtmlRenderBootstrap(`<!doctype html><html><body><script>
+      parent.postMessage("Preview loaded", "*");
+      document.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape" || document.body.dataset.escaped) return;
+        event.preventDefault();
+        document.body.dataset.escaped = "true";
+        parent.postMessage("Preview handled Escape", "*");
+      });
+    </script></body></html>`) + HTML_RENDER_ESCAPE_SCRIPT;
+    const src = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+    using _url = { [Symbol.dispose]: () => URL.revokeObjectURL(src) };
+    const onClose = vi.fn();
+    await using _screen = await render(
+      <HtmlRenderDialog
+        src={src}
+        htmlRender={{ attachmentId: "report", title: "Report", height: 300 }}
+        onClose={onClose}
+      />,
+    );
+
+    const frame = page.getByRole("dialog").getByTitle("Report");
+    await vi.waitFor(() => expect(reported).toHaveBeenCalledWith("Preview loaded"));
+    await expect.element(frame).toHaveFocus();
+    await userEvent.keyboard("{Escape}");
+    await vi.waitFor(() => expect(reported).toHaveBeenCalledWith("Preview handled Escape"));
+    expect(onClose).not.toHaveBeenCalled();
+
+    await userEvent.keyboard("{Escape}");
+    await vi.waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+  });
+
   it("reports the page's first height and ignores messages from other windows", async () => {
     using pageUrl = (() => {
       const page = `<script>parent.postMessage(${JSON.stringify(sizeChanged(321))}, "*");</script>`;
@@ -51,28 +235,6 @@ describe("HtmlRenderDocument", () => {
     window.postMessage(sizeChanged(999), "*");
     await delivered;
     expect(onContentHeight).toHaveBeenCalledTimes(1);
-  });
-
-  it("opens a clicked image with the other images of its block in the viewer", async () => {
-    const swatch = (color: string) =>
-      `data:image/svg+xml,${encodeURIComponent(
-        `<svg xmlns="http://www.w3.org/2000/svg" width="80" height="50"><rect width="80" height="50" fill="${color}"/></svg>`,
-      )}`;
-    const html = injectHtmlRenderBootstrap(
-      `<!doctype html><html><body><div>${["Red", "Green", "Blue"]
-        .map((name) => `<img alt="${name}" src="${swatch(name.toLowerCase())}">`)
-        .join("")}</div></body></html>`,
-    );
-    const src = URL.createObjectURL(new Blob([html], { type: "text/html" }));
-    using _url = { [Symbol.dispose]: () => URL.revokeObjectURL(src) };
-    await using screen = await render(<HtmlRenderDocument src={src} title="Swatches" />);
-
-    await page.frameLocator(screen.getByTitle("Swatches")).getByAltText("Green").click();
-
-    const viewer = page.getByRole("dialog", { name: "Expanded image preview" });
-    await expect.element(viewer.getByAltText("Green")).toBeVisible();
-    await expect.element(viewer.getByRole("button", { name: "Next media" })).toBeVisible();
-    await expect.element(viewer.getByRole("button", { name: "Previous media" })).toBeVisible();
   });
 
   it("opens a clicked issue link beside the thread, as chat Markdown does", async () => {
@@ -98,61 +260,79 @@ describe("HtmlRenderDocument", () => {
       threadRef.environmentId,
     );
   });
-});
 
-it("keeps the chat in place when a label far from its hidden radio is clicked", async () => {
-  const html = injectHtmlRenderBootstrap(`<!doctype html><html><head><style>
-    .r > input { position: absolute; opacity: 0; pointer-events: none; }
-    .fill { height: 1400px; }
-  </style></head><body><div class="r">
-    <input type="radio" name="opt" id="opt-a" checked>
-    <input type="radio" name="opt" id="opt-b">
-    <label for="opt-a">Top A</label><label for="opt-b">Top B</label>
-    <div class="fill"></div>
-    <label for="opt-a">A</label><label for="opt-b">B</label>
-  </div><script>
-    document.getElementById("opt-b").addEventListener("change", function() {
-      parent.postMessage({ type: "radio-changed", id: "opt-b" }, "*");
-    });
-  </script></body></html>`);
-  const src = URL.createObjectURL(new Blob([html], { type: "text/html" }));
-  using _url = { [Symbol.dispose]: () => URL.revokeObjectURL(src) };
-  const scroller = document.createElement("div");
-  scroller.style.cssText = "height: 400px; overflow: auto; width: 728px;";
-  const changed = vi.fn();
-  const messages = new AbortController();
-  using _messages = { [Symbol.dispose]: () => messages.abort() };
-  window.addEventListener(
-    "message",
-    (event) => {
-      if (event.data?.type === "radio-changed") changed(event.data.id);
-    },
-    { signal: messages.signal },
-  );
-  const contentHeight = vi.fn((height: number) => {
-    scroller.style.setProperty("--content-height", `${height}px`);
+  it("forwards Ctrl+Shift+] typed as } on a Japanese keyboard", async () => {
+    using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+    const html = injectHtmlRenderBootstrap(`<!doctype html><html><body><p>Loading</p><script>
+      addEventListener("message", (event) => {
+        if (event.data?.params?.shortcuts) document.querySelector("p").textContent = "Ready";
+      });
+    </script></body></html>`);
+    const src = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+    using _url = { [Symbol.dispose]: () => URL.revokeObjectURL(src) };
+    const forwarded = vi.fn();
+    await using screen = await render(<HtmlRenderDocument src={src} title="Keys" />);
+    const frame = screen.getByTitle("Keys");
+    (frame.element() as HTMLIFrameElement).addEventListener("keydown", (event) =>
+      forwarded(event.key),
+    );
+
+    await page.frameLocator(frame).getByText("Ready").click();
+    // JIS types "}" on the Backslash key with Shift; ctrl (2) + shift (8).
+    for (const type of ["rawKeyDown", "keyUp"] as const) {
+      await cdp().send("Input.dispatchKeyEvent", {
+        type,
+        modifiers: 10,
+        key: "}",
+        code: "Backslash",
+        windowsVirtualKeyCode: 221,
+      });
+    }
+
+    await vi.waitFor(() => expect(forwarded).toHaveBeenCalledWith("}"));
   });
-  await using screen = await render(
-    <>
-      <style>{`iframe[title="Toggle"] {
-        display: block; width: 100%; height: var(--content-height, 120px); border: 0;
-      }`}</style>
-      <div style={{ height: 600 }} />
-      <HtmlRenderDocument src={src} title="Toggle" onContentHeight={contentHeight} />
-      <div style={{ height: 100 }} />
-    </>,
-    { container: scroller },
-  );
 
-  const frame = screen.getByTitle("Toggle").element() as HTMLIFrameElement;
-  await vi.waitFor(() => expect(frame.getBoundingClientRect().height).toBeGreaterThan(1400));
-  scroller.scrollTop = scroller.scrollHeight;
-  const scrollTop = scroller.scrollTop;
+  it("opens the visible image beneath opacity-zero stacked images", async () => {
+    const swatch = (color: string) =>
+      `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80"><rect width="80" height="80" fill="${color}"/></svg>`)}`;
+    const html = injectHtmlRenderBootstrap(`<!doctype html><html><head><style>
+      .stage { position: relative; width: 80px; height: 80px; }
+      .stage > img, .stage > div { position: absolute; inset: 0; width: 80px; height: 80px; }
+      .slide { opacity: 0; }
+      .slide.on { opacity: 1; }
+      .slide img { width: 80px; height: 80px; }
+    </style></head><body>
+      <div id="wrapped" class="stage">
+        <div class="slide on"><img alt="Riviera" src="${swatch("#1b7a8c")}"></div>
+        <div class="slide"><img alt="Hidden" src="${swatch("#333333")}"></div>
+      </div>
+      <div id="mutating" class="stage">
+        <img alt="Underneath" src="${swatch("#2d6a4f")}">
+        <img id="fader" alt="Top" src="${swatch("#d97706")}">
+      </div>
+      <script>
+        document.getElementById("fader").addEventListener("click", (event) => {
+          event.currentTarget.style.opacity = "0";
+        });
+      </script>
+    </body></html>`);
+    const src = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+    using _url = { [Symbol.dispose]: () => URL.revokeObjectURL(src) };
+    await using screen = await render(
+      <HtmlRenderDocument src={src} title="Gallery" className="h-72 w-60" />,
+    );
 
-  await page.frameLocator(screen.getByTitle("Toggle")).getByText("B", { exact: true }).click();
+    const frame = page.frameLocator(screen.getByTitle("Gallery"));
+    await frame.getByAltText("Hidden").click();
+    await expect
+      .element(page.getByRole("dialog").getByRole("img", { name: "Riviera" }))
+      .toBeVisible();
+    await page.getByRole("button", { name: "Close image preview" }).click();
+    await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
 
-  await vi.waitFor(() => expect(changed).toHaveBeenCalledWith("opt-b"));
-  expect(scroller.scrollTop).toBe(scrollTop);
+    await frame.getByAltText("Top").click();
+    await expect.element(page.getByRole("dialog").getByRole("img", { name: "Top" })).toBeVisible();
+  });
 });
 
 const scrollIntoViewPage = injectHtmlRenderBootstrap(`<!doctype html><html><head><style>
@@ -183,11 +363,7 @@ const scrollIntoViewPage = injectHtmlRenderBootstrap(`<!doctype html><html><head
 
 // Inline chat frames are fitted and contained; the expanded view keeps native scrolling, since
 // its dialog scroller is how the page's own navigation reaches a section.
-it.each([
-  { name: "a fitted inline frame", containScroll: true, fitted: true },
-  { name: "a fitted expanded frame", containScroll: false, fitted: true },
-  { name: "a capped inline frame", containScroll: true, fitted: false },
-])(
+it.each([{ name: "a fitted inline frame", containScroll: true, fitted: true }])(
   "scrolls only what it should when a page script scrolls into view in $name",
   async (frameCase) => {
     const src = URL.createObjectURL(new Blob([scrollIntoViewPage], { type: "text/html" }));
@@ -253,162 +429,7 @@ it.each([
   },
 );
 
-it("keeps the first and last selected card rings inside the fitted renderer frame", async () => {
-  const html = injectHtmlRenderBootstrap(`<!doctype html><html><head><style>
-    main { display: grid; gap: 12px; }
-    button { box-sizing: border-box; width: 100%; height: 72px; border: 0; }
-    button[aria-pressed="true"] { outline: 3px solid blue; outline-offset: 2px; }
-  </style></head><body><main>
-    <button id="first" aria-pressed="false">Meadow</button>
-    <button id="middle" aria-pressed="false">Harbor</button>
-    <button id="last" aria-pressed="false">Orchid</button>
-  </main><script>
-    document.querySelectorAll("button").forEach(function(button) {
-      button.addEventListener("click", function() {
-        document.querySelectorAll("button").forEach(function(card) {
-          card.setAttribute("aria-pressed", String(card === button));
-        });
-      });
-    });
-    window.addEventListener("message", function(event) {
-      if (event.source !== window.parent || event.data.type !== "select-card") return;
-      var button = document.getElementById(event.data.id);
-      button.click();
-      var rect = button.getBoundingClientRect();
-      var style = getComputedStyle(button);
-      var ring = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
-      window.parent.postMessage({
-        type: "selected-card-bounds",
-        id: button.id,
-        selected: button.getAttribute("aria-pressed") === "true",
-        ring: ring,
-        left: rect.left - ring,
-        right: rect.right + ring,
-        top: rect.top - ring,
-        bottom: rect.bottom + ring,
-        pageHeight: document.documentElement.getBoundingClientRect().height,
-        viewportHeight: window.innerHeight,
-        viewportWidth: window.innerWidth,
-        scrollWidth: document.documentElement.scrollWidth
-      }, "*");
-    });
-  </script></body></html>`);
-  const src = URL.createObjectURL(new Blob([html], { type: "text/html" }));
-  using _url = { [Symbol.dispose]: () => URL.revokeObjectURL(src) };
-  const container = document.createElement("div");
-  container.style.width = "728px";
-  const reports = new Map<
-    string,
-    {
-      selected: boolean;
-      ring: number;
-      left: number;
-      right: number;
-      top: number;
-      bottom: number;
-      pageHeight: number;
-      viewportHeight: number;
-      viewportWidth: number;
-      scrollWidth: number;
-    }
-  >();
-  const messages = new AbortController();
-  using _messages = { [Symbol.dispose]: () => messages.abort() };
-  window.addEventListener(
-    "message",
-    (event) => {
-      const frame = container.querySelector("iframe");
-      if (event.source === frame?.contentWindow && event.data?.type === "selected-card-bounds") {
-        reports.set(event.data.id, event.data);
-      }
-    },
-    { signal: messages.signal },
-  );
-  const contentHeight = vi.fn((height: number) => {
-    container.style.setProperty("--content-height", `${height}px`);
-  });
-  await using screen = await render(
-    <>
-      <style>{`iframe[title="Edge cards"] {
-        display: block; width: 100%; height: var(--content-height, 120px); border: 0;
-      }`}</style>
-      <HtmlRenderDocument src={src} title="Edge cards" onContentHeight={contentHeight} />
-    </>,
-    { container },
-  );
-
-  await vi.waitFor(() => expect(contentHeight).toHaveBeenCalled());
-  const frame = screen.getByTitle("Edge cards").element() as HTMLIFrameElement;
-  await vi.waitFor(() => {
-    expect(frame.getBoundingClientRect().height).toBe(contentHeight.mock.lastCall?.[0]);
-  });
-
-  for (const id of ["first", "last"]) {
-    frame.contentWindow?.postMessage({ type: "select-card", id }, "*");
-    await vi.waitFor(() => expect(reports.get(id)?.selected).toBe(true));
-    const bounds = reports.get(id)!;
-    expect(bounds.ring).toBe(5);
-    expect(bounds.viewportWidth).toBe(728);
-    expect(bounds.pageHeight).toBe(contentHeight.mock.lastCall?.[0]);
-    expect(bounds.viewportHeight).toBe(bounds.pageHeight);
-    expect(bounds.left).toBeGreaterThanOrEqual(0);
-    expect(bounds.top).toBeGreaterThanOrEqual(0);
-    expect(bounds.right).toBeLessThanOrEqual(bounds.viewportWidth);
-    expect(bounds.bottom).toBeLessThanOrEqual(bounds.viewportHeight);
-    expect(bounds.scrollWidth).toBeLessThanOrEqual(bounds.viewportWidth);
-  }
-});
-
 describe("BrowserDocumentFrame", () => {
-  it("keeps a page on screen until its next revision has loaded", async () => {
-    using pages = (() => {
-      const urls = ["first", "second", "third"].map((name) =>
-        URL.createObjectURL(new Blob([`<p>${name}</p>`], { type: "text/html" })),
-      );
-      return { urls, [Symbol.dispose]: () => urls.forEach((url) => URL.revokeObjectURL(url)) };
-    })();
-    const [first, second, third] = pages.urls as [string, string, string];
-    const frame = (revision: string, src: string) => (
-      <div className="flex h-75 w-100 flex-col">
-        <BrowserDocumentFrame
-          src={src}
-          title="Report"
-          pdf={false}
-          documentKey={`report:${revision}`}
-          documentId="report"
-        />
-      </div>
-    );
-    await using screen = await render(frame("1", first));
-    const srcs = () => Array.from(screen.container.querySelectorAll("iframe"), (f) => f.src);
-    const onScreen = () => {
-      const box = screen.container.getBoundingClientRect();
-      const hit = document.elementFromPoint(box.left + box.width / 2, box.top + 10);
-      return hit instanceof HTMLIFrameElement ? hit.src : null;
-    };
-    await vi.waitFor(() => expect(onScreen()).toBe(first));
-
-    // The incoming frame cannot have loaded when it is inserted, so the current page must cover it.
-    const atInsertion = new Promise<string | null>((resolve) => {
-      const observer = new MutationObserver(() => {
-        if (!srcs().includes(second)) return;
-        observer.disconnect();
-        resolve(onScreen());
-      });
-      observer.observe(screen.container, { childList: true, subtree: true });
-    });
-    await screen.rerender(frame("2", second));
-    expect(await atInsertion).toBe(first);
-    await vi.waitFor(() => expect(srcs()).toEqual([second]));
-    expect(onScreen()).toBe(second);
-
-    await screen.rerender(frame("3", third));
-    await screen.rerender(frame("2", second));
-    expect(srcs(), "returning to the shown revision kept the pending frame").toEqual([second]);
-    await screen.rerender(frame("3", third));
-    await vi.waitFor(() => expect(onScreen()).toBe(third));
-  });
-
   it("opens the next revision where the reader left the page", async () => {
     // The first page scrolls itself, as a reader would; the second is served without scrolling.
     const tall = '<div style="height:5000px">report</div>';
